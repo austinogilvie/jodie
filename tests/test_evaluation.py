@@ -81,6 +81,15 @@ def test_select_orders():
     repeated = EvalContact("repeated", ("x", "x"), None, None)
     assert select_orders(repeated) == [("x", "x")]
 
+    # The unquoted words of a name move as one block, in the order typed.
+    block = EvalContact("block", ("Jan", "de", "Vries", "Acme", "j@x.example"), None, None,
+                        name_words=3)
+    moved = select_orders(block)
+    assert len(moved) == 6 == len(set(moved)) and moved[0] == block.args
+    for order in moved:
+        start = order.index("Jan")
+        assert order[start:start + 3] == ("Jan", "de", "Vries")
+
 
 def test_adapt_accepts_both_result_shapes():
     fields = {"first_name": "Jane", "last_name": "Doe", "company": None, "job_title": "CEO"}
