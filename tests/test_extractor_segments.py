@@ -199,10 +199,12 @@ def test_unquoted_name_with_quoted_title():
     assert fields["company"] == "Acme"
 
 
-def test_unquoted_words_rejoin_into_one_company():
+def test_one_word_arguments_are_not_rejoined_into_a_company():
+    # Only the name may be rebuilt from one-word arguments; "Labs" alone is
+    # not a company name, so "Acme" is chosen and "Labs" dropped.
     fields = parse_contact_fields(["Jane Doe", "jane@example.com", "Acme", "Labs", "VP Engineering"])
 
-    assert fields["company"] == "Acme Labs"
+    assert fields["company"] == "Acme"
 
 
 # --- Single-string input -----------------------------------------------------
@@ -317,3 +319,155 @@ def test_pipeline_uses_segment_aware_extraction():
 
     assert fields["job_title"] == "VP Engineering"
     assert fields["company"] == "Acme"
+
+
+# --- One-word arguments, company-like arguments, competing titles -----------
+
+def _both_orders(head, a, b):
+    return [head + [a, b], head + [b, a]]
+
+
+@pytest.mark.parametrize(
+    "arguments", _both_orders(["Mark Chase", "mark@example.com"], "Chase", "Partner")
+)
+def test_one_word_title_and_company_stay_separate(arguments):
+    fields = parse_contact_fields(arguments)
+
+    assert (fields["first_name"], fields["last_name"]) == ("Mark", "Chase")
+    assert fields["email"] == "mark@example.com"
+    assert fields["job_title"] == "Partner"
+    assert fields["company"] == "Chase"
+
+
+@pytest.mark.parametrize(
+    "arguments", _both_orders(["Jane Doe", "jane@example.com"], "Acme", "Berlin")
+)
+def test_one_word_leftovers_are_not_rejoined(arguments):
+    fields = parse_contact_fields(arguments)
+
+    assert (fields["first_name"], fields["last_name"]) == ("Jane", "Doe")
+    assert fields["company"] in {"Acme", "Berlin"}
+    assert " " not in fields["company"]
+
+
+def test_first_one_word_leftover_is_the_company():
+    fields = parse_contact_fields(["Jane Doe", "jane@example.com", "Acme", "Berlin"])
+
+    assert fields["company"] == "Acme"
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["Jane", "Doe", "jane@example.com", "Acme", "VP Engineering"],
+        ["jane@example.com", "Jane", "Doe", "VP Engineering", "Acme"],
+    ],
+)
+def test_one_word_arguments_rejoin_only_into_the_name(arguments):
+    fields = parse_contact_fields(arguments)
+
+    assert (fields["first_name"], fields["last_name"]) == ("Jane", "Doe")
+    assert fields["job_title"] == "VP Engineering"
+    assert fields["company"] == "Acme"
+
+
+def test_company_argument_is_not_split_into_title_and_company():
+    fields = parse_contact_fields(["Jane Doe", "jane@example.com", "Growth Marketing Partners"])
+
+    assert (fields["first_name"], fields["last_name"]) == ("Jane", "Doe")
+    assert fields["job_title"] is None
+    assert fields["company"] == "Growth Marketing Partners"
+
+
+@pytest.mark.parametrize(
+    "arguments", _both_orders(["Jane Doe", "jane@example.com"], "President Foods", "Analyst")
+)
+def test_clean_title_argument_beats_seniority_led_company(arguments):
+    fields = parse_contact_fields(arguments)
+
+    assert (fields["first_name"], fields["last_name"]) == ("Jane", "Doe")
+    assert fields["job_title"] == "Analyst"
+    assert fields["company"] == "President Foods"
+
+
+@pytest.mark.parametrize(
+    "arguments", _both_orders(["Jane Doe", "jane@example.com"], "Head Start Labs", "Teacher")
+)
+def test_business_term_argument_does_not_donate_a_title(arguments):
+    fields = parse_contact_fields(arguments)
+
+    assert (fields["first_name"], fields["last_name"]) == ("Jane", "Doe")
+    assert fields["job_title"] == "Teacher"
+    assert fields["company"] == "Head Start Labs"
+
+
+def test_business_term_argument_with_ambiguous_title_word_is_all_company():
+    fields = parse_contact_fields(["Jane Doe", "jane@example.com", "Head Start Labs"])
+
+    assert fields["job_title"] is None
+    assert fields["company"] == "Head Start Labs"
+
+
+@pytest.mark.parametrize(
+    ("segment", "title", "company"),
+    [
+        ("CEO Acme Inc", "CEO", "Acme Inc"),
+        ("VP Engineering Acme Inc", "VP Engineering", "Acme Inc"),
+    ],
+)
+def test_unambiguous_title_at_edge_of_company_argument(segment, title, company):
+    fields = parse_contact_fields(["Jane Doe", "jane@example.com", segment])
+
+    assert fields["job_title"] == title
+    assert fields["company"] == company
+
+
+@pytest.mark.parametrize("word", ["Analyst", "Teacher", "Consultant", "Specialist", "Coordinator", "Associate"])
+def test_title_vocabulary_includes_professional_roles(word):
+    fields = parse_contact_fields(["Jane Doe", "jane@example.com", "Acme Labs", word])
+
+    assert fields["job_title"] == word
+    assert fields["company"] == "Acme Labs"
+
+
+@pytest.mark.parametrize(
+    ("arguments", "first", "last", "title", "company"),
+    [
+        (["Ana Garcia Lopez", "jane@example.com", "Acme", "VP Engineering"],
+         "Ana", "Garcia Lopez", "VP Engineering", "Acme"),
+        (["jane@example.com", "Ana Garcia Lopez", "VP Engineering", "Acme"],
+         "Ana", "Garcia Lopez", "VP Engineering", "Acme"),
+        (["Jane Doe", "jane@example.com", "Founder & CEO", "Acme"],
+         "Jane", "Doe", "Founder & CEO", "Acme"),
+        (["Jane Doe", "jane@example.com", "Chief People Officer", "People Inc"],
+         "Jane", "Doe", "Chief People Officer", "People Inc"),
+        (["Jane Doe", "jane@example.com", "Data Scientist", "Data Corp"],
+         "Jane", "Doe", "Data Scientist", "Data Corp"),
+        (["Jane Doe", "jane@example.com", "Designer", "Design Within Reach"],
+         "Jane", "Doe", "Designer", "Design Within Reach"),
+        (["Maria del Carmen Ruiz", "jane@example.com", "Managing Director", "Acme Capital Partners"],
+         "Maria", "del Carmen Ruiz", "Managing Director", "Acme Capital Partners"),
+    ],
+)
+def test_title_and_company_that_share_words(arguments, first, last, title, company):
+    fields = parse_contact_fields(arguments)
+
+    assert (fields["first_name"], fields["last_name"]) == (first, last)
+    assert fields["job_title"] == title
+    assert fields["company"] == company
+
+
+@pytest.mark.parametrize(
+    ("text", "title", "company"),
+    [
+        ("Jane Doe\nVP, Engineering | Acme Corp\njane@example.com", "VP, Engineering", "Acme Corp"),
+        ("Jane Doe\nSenior Director of Sales, EMEA\nNorthwind Labs\njane@example.com",
+         "Senior Director of Sales", "Northwind Labs"),
+    ],
+)
+def test_signature_title_lines_next_to_company(text, title, company):
+    fields = parse_contact_fields(SignaturePreprocessor.preprocess(text))
+
+    assert (fields["first_name"], fields["last_name"]) == ("Jane", "Doe")
+    assert fields["job_title"] == title
+    assert fields["company"] == company

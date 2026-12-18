@@ -82,6 +82,12 @@ class TitleParser(BaseParser):
         # Creative
         "designer", "artist", "writer", "editor", "producer",
         
+        # Professional and education
+        "teacher", "instructor", "tutor", "recruiter", "accountant", "auditor",
+        "attorney", "lawyer", "paralegal", "nurse", "physician", "pharmacist",
+        "administrator", "technician", "strategist", "controller", "treasurer",
+        "secretary", "librarian", "account executive", "account manager",
+
         # Other
         "intern", "assistant", "coordinator", "specialist"
     }
