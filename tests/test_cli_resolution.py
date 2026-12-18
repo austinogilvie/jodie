@@ -265,7 +265,8 @@ def test_no_duplicated_name_reparse_in_cli():
     assert "HumanName" not in source
 
 
-# --- --explicit is unchanged ------------------------------------------------
+# --- --explicit reads only its positional fields --------------------------
+# (main() rejects a field flag next to --explicit; see test_cli_ambiguity.py.)
 
 def test_explicit_mode_reads_only_positional_fields():
     fields = resolve("--explicit", "jane@example.com", "Jane Doe", "Acme", "CEO", "--company", "Other Co")
@@ -353,7 +354,7 @@ def test_company_flag_decides_what_a_leftover_word_is():
 
 
 def test_ambiguous_input_still_uses_the_best_reading(capsys):
-    # Exit code 2, the prompt and the preview of alternatives are task #19.
+    # Exit code 2, the prompt and the preview of alternatives: test_cli_ambiguity.py.
     fields, outcome = resolve_with_outcome("Maria del Carmen", "Ruiz", "maria@gmail.com")
     assert outcome.is_ambiguous
     assert fields["first_name"] == outcome.best.fields["first_name"]
