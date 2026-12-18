@@ -16,7 +16,9 @@
    assigned, a name must be plausible as a name, a title must be a phrase
    the vocabulary recognises or a single role word. Flags are constraints: a
    flagged field is closed, and a fragment that restates a flagged value is
-   consumed before readings are built.
+   consumed before readings are built. Unquoted words around a lowercase
+   surname particle (``Jan`` ``de`` ``Vries``) are one given name and one
+   family name; see ``_join_particles`` for where the family name ends.
 4. **Tiers.** Readings are compared by ``Tiers``, a tuple with one element
    per tier of the spec (1a, 1b, 2 ... 8), compared element by element. There
    are no weights and nothing is added up across tiers. Tier 8 (a stated
@@ -234,7 +236,8 @@ class Tiers(NamedTuple):
     handle_word: int    # 1b  the email handle equals one word of the name
     domain: int         # 2   the company fragment matches the email or website domain
     title_phrase: int   # 3   2 a whole recognised title phrase, 1 part of one, 0 no title
-    grouping: int       # 4   1 one-word fragment then name fragment read as given, family;
+    grouping: int       # 4   1 one-word fragment then name fragment read as given, family
+                        #     (0 when the family name stops short of unquoted words it could hold);
                         #     -1 two one-word arguments read as the name after a two-word name argument
     shape: int          # 5   name shape (complete two-word > given and family > one part), then business term
     names_list: int     # 6   the name's first word is in the given-names list
@@ -805,6 +808,17 @@ def _same_words(text: str, value: Optional[str]) -> bool:
     return bool(value) and _fold_words(text) == _fold_words(value)
 
 
+def _particles_then(text: str, value: Optional[str]) -> bool:
+    """True when ``text`` is surname particles followed by exactly ``value``."""
+    words = text.split()
+    size = len(_fold_words(value or ""))
+    return (
+        0 < size < len(words)
+        and _same_words(" ".join(words[-size:]), value)
+        and all(_is_particle(word) for word in words[:-size])
+    )
+
+
 # --------------------------------------------------------------------------
 # Name candidates
 # --------------------------------------------------------------------------
@@ -815,6 +829,13 @@ class _Frag:
     slot: int                 # position among fragments and the title marker
     shape: Optional[_Shape]   # None when the fragment cannot be a name
     company_ok: bool
+    unit: str = ""            # "unit" for a family name joined at a surname particle
+                              # (see ``_join_particles``), "short" when it stops early
+
+    @property
+    def particle_unit(self) -> bool:
+        """A joined family name that starts with its particle (``de Vries``)."""
+        return bool(self.unit) and _is_particle(_first_word(self.fragment.text))
 
     @property
     def text(self) -> str:
@@ -893,6 +914,8 @@ def _pair_ok(given: _Frag, family: _Frag) -> bool:
     """Hard filter for a name built from a given fragment and a family fragment."""
     if given.shape is None or family.shape is None or given.shape.particle_led:
         return False
+    if given.unit:
+        return False   # joined as a family name
     if _name_word_total(given.text, family.text) > MAX_PAIR_NAME_WORDS:
         return False
     if set(_fold_words(given.text)) & set(_fold_words(family.text)):
@@ -912,6 +935,22 @@ def _pair_name(
         complete=True, by_default=False, grouping=grouping, reasons=reasons, between=between,
     )
     return _aligned(name, handles)
+
+
+def _split_by_handle(name: _Name, handles: List[str]) -> None:
+    """Move the given/family boundary of unquoted words to where a handle puts it.
+
+    ``Maria`` ``del`` ``Carmen`` ``Ruiz`` with ``mruiz@`` is Maria del Carmen /
+    Ruiz, as the same words in one argument are. Without a handle that shows
+    one boundary the name stays one given word, then the family name.
+    """
+    for handle in handles:
+        fit = ev.handle_split(handle, list(name.words), keep_order=True)
+        if fit is not None and fit.split is not None:
+            (g0, g1), (f0, f1) = fit.split
+            name.given, name.family = " ".join(name.words[g0:g1]), " ".join(name.words[f0:f1])
+            name.reasons = (Evidence("last_name", "handle_full", fit.detail),)
+            return
 
 
 def _grouped_name_before(frags: List[_Frag], index: int) -> bool:
@@ -949,7 +988,10 @@ def _name_candidates(
       the one-word argument comes first (tier 4), unless the email handle
       equals the first word of the other fragment, which then holds the given
       name. Tier 4 is silent when the given-names list places the given name
-      at the start of the multi-word fragment and not in the one-word one;
+      at the start of the multi-word fragment and not in the one-word one,
+      and for a family name joined at a surname particle that stops short of
+      the words after it (``_join_particles``). A family name joined from
+      unquoted words is split where a handle puts the boundary;
     * two fragments anywhere when the email handle is explained by the pair
       and by neither alone; the given name follows the one alignment that
       fits, else the typed order;
@@ -1060,15 +1102,25 @@ def _name_candidates(
             # A one-word argument that follows another one is the end of an
             # unquoted name ("Jane" "Doe" "Acme Rockets"), not a given name.
             trails = i > 0 and usable(frags[i - 1]) and frags[i - 1].single and a.slot - frags[i - 1].slot == 1
-            follows = a.single and b.slot - a.slot == 1 and not contradicted and not trails
-            reason = Evidence(
-                "last_name", "grouping",
-                "one-word argument, then a name argument: given, then family",
+            # A family name cut short of the unquoted words after it is one
+            # guess among several: the grouping does not vouch for it.
+            follows = (
+                a.single and b.slot - a.slot == 1 and not contradicted and not trails
+                and b.unit != "short"
             )
-            names.append(_pair_name(
+            if not follows:
+                detail = "typed after the given name"
+            elif b.unit:
+                detail = "one-word argument, then a surname particle: given, then family"
+            else:
+                detail = "one-word argument, then a name argument: given, then family"
+            name = _pair_name(
                 i, j, frags, handles, grouping=1 if follows else 0,
-                reasons=(reason,) if follows else (),
-            ))
+                reasons=(Evidence("last_name", "grouping", detail),),
+            )
+            if b.unit:
+                _split_by_handle(name, handles)
+            names.append(name)
 
     # Two one-word arguments with the company between them.
     for i in range(len(frags)):
@@ -1204,6 +1256,8 @@ def _company_options(
         # The caller grouped nothing, so adjacent leftover words are one company.
         runs: List[List[int]] = []
         for index in free:
+            if frags[index].particle_unit:
+                continue   # a surname particle between name words never starts a company
             last = runs[-1][-1] if runs else None
             if last is not None and index == last + 1 and frags[index].slot - frags[last].slot == 1:
                 runs[-1].append(index)
@@ -1218,13 +1272,93 @@ def _company_options(
     return options
 
 
-def _build_layout(
+def _lone_word(item: Optional[Fragment]) -> bool:
+    return item is not None and item.whole and len(item.text.split()) == 1
+
+
+def _join_particles(items: List[Optional[Fragment]]) -> List[List[Tuple[Optional[Fragment], str]]]:
+    """Read unquoted words around a surname particle as given name, then family name.
+
+    ``Jan`` ``de`` ``Vries``: a lowercase particle typed as an argument of its
+    own, after a name word, belongs to a family name. In the run of adjacent
+    one-word arguments that holds it, one word in front of the particle is
+    the given name and the words after that one, through the particle and at
+    least one word behind it, are joined into one family-name fragment, as if
+    the caller had typed ``Jan "de Vries"``. The particle is then never a
+    fragment of its own.
+
+    Nothing in unquoted words shows where the name starts or ends, so each
+    reading is offered as a layout of its own, the one with the most words
+    in the name first:
+
+    * every word in front of the particle may be the given name (``Juan``
+      ``Ponce`` ``de`` ``Leon``: Juan / Ponce de Leon; ``Globex`` ``Daniel``
+      ``van`` ``Horn``: Daniel / van Horn once the domain names Globex);
+    * the family name may end at every word behind the particle (``Maria``
+      ``del`` ``Carmen`` ``Ruiz``: ``del Carmen Ruiz``, or ``del Carmen``
+      with ``Ruiz`` left for the company).
+
+    A name holds at most ``MAX_PAIR_NAME_WORDS`` name words; a word past that
+    is never part of the family name (``Daniel van Horn Bell`` ``Globex``).
+
+    A family name that stops before a word it could hold is marked
+    ``short``: tier 4 does not vouch for it, so it is chosen only on evidence
+    from a higher tier (the email handle is explained by the shorter name;
+    the words left over match the domain). It is marked ``unit`` like the
+    longest one when the words left over hold a business term (``Jan de
+    Vries Acme Labs``), which is evidence of a company in itself. With no
+    such evidence every word stays in the name.
+
+    Returns the layouts as ``(item, mark)`` lists, or an empty list when no
+    particle stands between name words (a capitalised ``De`` or ``La`` is not
+    a particle; a particle in front of the first word joins nothing).
+    """
+    start = 0
+    while start < len(items):
+        stop = start
+        while stop < len(items) and _lone_word(items[stop]) and (
+            _is_particle(items[stop].text) or _name_shape(items[stop].text) is not None
+        ):
+            stop += 1
+        words = [item.text for item in items[start:stop]]
+        first = next((index for index, word in enumerate(words) if _is_particle(word)), 0)
+        variants = []
+        for given in range(first):
+            ends: List[int] = []
+            for end in range(first + 1, len(words)):
+                family = " ".join(words[given + 1:end + 1])
+                if _name_word_total(words[given], family) > MAX_PAIR_NAME_WORDS:
+                    break
+                if not _is_particle(words[end]) and _name_shape(family) is not None:
+                    ends.append(end)
+            for end in reversed(ends):
+                lead, after = start + given + 1, start + end + 1
+                rest: List[str] = []
+                for item in items[after:]:
+                    if not _lone_word(item):
+                        break
+                    rest.append(item.text)
+                short = end < ends[-1] and not _company_shaped(" ".join(rest))
+                family = Fragment(
+                    " ".join(words[given + 1:end + 1]), items[lead].source, items[lead].separator, True,
+                )
+                variants.append(
+                    [(item, "") for item in items[:lead]]
+                    + [(family, "short" if short else "unit")]
+                    + [(item, "") for item in items[after:]]
+                )
+        if variants:
+            return variants
+        start = max(stop, start + 1)
+    return []
+
+
+def _build_layouts(
     pieces: List[_Piece], option: Optional[_TitleOption], constraints: Constraints,
     first_flag: Optional[str], last_flag: Optional[str],
-) -> _Layout:
-    frags: List[_Frag] = []
-    extra: List[str] = []
-    slot = 0
+) -> List[_Layout]:
+    """The layouts for one title option: one, or one per family name that
+    unquoted words around a surname particle can form (``_join_particles``)."""
     items = _layout(pieces, option)
 
     # Free text with a business term and no separators: "Jane Doe Acme Labs".
@@ -1239,7 +1373,20 @@ def _build_layout(
                     Fragment(split[1], only.source, "title", False),
                 ]
 
-    for item in items:
+    variants = _join_particles(items) or [[(item, "") for item in items]]
+    return [
+        _build_layout(option, variant, constraints, first_flag, last_flag) for variant in variants
+    ]
+
+
+def _build_layout(
+    option: Optional[_TitleOption], items: List[Tuple[Optional[Fragment], str]],
+    constraints: Constraints, first_flag: Optional[str], last_flag: Optional[str],
+) -> _Layout:
+    frags: List[_Frag] = []
+    extra: List[str] = []
+    slot = 0
+    for item, mark in items:
         if item is None:
             slot += 1
             continue
@@ -1256,10 +1403,14 @@ def _build_layout(
             continue
         if first_flag and last_flag and _same_words(text, f"{first_flag} {last_flag}"):
             continue
+        if mark and _particles_then(text, last_flag):
+            continue   # "de" "Vries" with --last Vries: the flag restates the family name
         if len(frags) >= MAX_FRAGMENTS:
             extra.append(text)
             continue
-        frags.append(_Frag(item, slot, _name_shape(text), _usable_company_text(text)))
+        frag = _Frag(item, slot, _name_shape(text), _usable_company_text(text), mark)
+        frag.company_ok = frag.company_ok and not frag.particle_unit
+        frags.append(frag)
         slot += 1
     return _Layout(option, frags, extra)
 
@@ -1292,6 +1443,17 @@ def _name_grade(name: Optional[_Name]) -> int:
     return 2
 
 
+def _strands_particle(frags: List[_Frag], name: _Name) -> bool:
+    """True when the name takes the word in front of a particle and not the
+    family name joined at that particle (``Acme`` ``Jan`` with ``de Vries``
+    left over): a particle is never left dangling behind its name."""
+    return any(
+        frag.particle_unit and index not in name.frags and index - 1 in name.frags
+        and frag.slot - frags[index - 1].slot == 1
+        for index, frag in enumerate(frags) if index
+    )
+
+
 def _candidates(layouts: List[_Layout], context: _Context) -> List[_Candidate]:
     result: List[_Candidate] = []
     closed_first, closed_last = bool(context.first_flag), bool(context.last_flag)
@@ -1305,6 +1467,8 @@ def _candidates(layouts: List[_Layout], context: _Context) -> List[_Candidate]:
         open_title = bool(layout.option and layout.option.joined == "open")
 
         for name in names:
+            if name is not None and _strands_particle(frags, name):
+                continue
             first, last, name_reasons = _apply_name_flags(name, context.first_flag, context.last_flag)
             final_words = tuple(f"{first or ''} {last or ''}".split())
             grade = _name_grade(name)
@@ -1477,7 +1641,7 @@ def _reading(candidate: _Candidate, layout: _Layout, context: _Context) -> Readi
     ignored = [frag.text for index, frag in enumerate(frags) if index not in used]
     ignored.extend(layout.extra)
     ignored.extend(context.dropped)
-    return Reading(fields, evidence, ignored)
+    return Reading(fields, list(dict.fromkeys(evidence)), ignored)
 
 
 def _without_address(
@@ -1560,7 +1724,10 @@ def _interpret(
 
     options: List[Optional[_TitleOption]] = [None]
     options.extend(_title_options(pieces))
-    layouts = [_build_layout(pieces, option, constraints, first_flag, last_flag) for option in options]
+    layouts = [
+        layout for option in options
+        for layout in _build_layouts(pieces, option, constraints, first_flag, last_flag)
+    ]
     candidates = _candidates(layouts, context)
     candidates.sort(key=lambda candidate: (candidate.tiers, candidate.prefer), reverse=True)
     return candidates, layouts, context

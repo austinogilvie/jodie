@@ -88,10 +88,17 @@ def select_orders(contact: EvalContact, max_orders: int = 24) -> List[Tuple[str,
 
     When there are more permutations than ``max_orders``, the rest are drawn
     with a random generator seeded from the contact id, so the selection is
-    the same on every run.
+    the same on every run. The first ``contact.name_words`` arguments move as
+    one block, in the order typed.
     """
     typed = tuple(contact.args)
-    others = [p for p in itertools.permutations(typed) if p != typed]
+    block = max(contact.name_words, 1)
+    units = [typed[:block]] + [(argument,) for argument in typed[block:]]
+    others = [
+        p for p in (tuple(itertools.chain.from_iterable(order))
+                    for order in itertools.permutations(units))
+        if p != typed
+    ]
     others = list(dict.fromkeys(others))  # repeated words give repeated orders
     room = max(max_orders - 1, 0)
     if len(others) > room:

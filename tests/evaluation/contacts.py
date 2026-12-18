@@ -15,6 +15,11 @@ Conventions:
   recovered once the arguments are shuffled (the name is typed as unquoted
   single words and nothing else pins the order). In shuffled orders either
   order of the two name words counts as correct.
+* ``name_words`` is set on contacts whose name is typed as unquoted single
+  words in an order that carries meaning (``Jan`` ``de`` ``Vries``: the
+  particle belongs to the word after it). The first ``name_words`` arguments
+  are that name; they stay together and in order while the other arguments
+  move around them.
 * ``expect_ambiguous`` marks input the spec says must be reported as
   ambiguous (#15, section 5).
 * ``spec`` names the spec #15 row or criterion a contact comes from.
@@ -37,6 +42,7 @@ class EvalContact:
     email: Optional[str] = None
     flags: Dict[str, str] = field(default_factory=dict)
     order_free_name: bool = False
+    name_words: int = 0
     expect_ambiguous: bool = False
     spec: str = ""
 
@@ -200,4 +206,19 @@ CONTACTS = (
     _c("r-family-or-company-work-domain", ["Maria del Carmen", "Ruiz", "maria@acme.example.com"],
        "Maria del Carmen", "Ruiz", "Acme", email="maria@acme.example.com",
        expect_ambiguous=True, spec="review of #18: tier 8 compares readings with the same name"),
+
+    # ---- Unquoted names with a surname particle (order of the name words kept) --
+    _c("p-particle-webmail", ["Jan", "de", "Vries", "jan@gmail.com"],
+       "Jan", "de Vries", None, email="jan@gmail.com", name_words=3,
+       spec="particle typed as its own argument joins the family name"),
+    _c("p-particle-two-words-after", ["Maria", "del", "Carmen", "Ruiz", "maria@gmail.com"],
+       "Maria", "del Carmen Ruiz", None, email="maria@gmail.com", name_words=4,
+       spec="no evidence of a company: every word stays in the name"),
+    _c("p-particle-company-by-domain",
+       ["Daniel", "van", "Horn", "Bell", "Globex", "dan@globex.example"],
+       "Daniel", "van Horn Bell", "Globex", email="dan@globex.example", name_words=4,
+       spec="the domain names the company; the rest is the name"),
+    _c("p-particle-company-by-handle", ["Jan", "de", "Vries", "Acme", "jdevries@gmail.com"],
+       "Jan", "de Vries", "Acme", email="jdevries@gmail.com", name_words=3,
+       spec="the handle is explained by the shorter name; the word left over is the company"),
 )
