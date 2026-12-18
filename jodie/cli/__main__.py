@@ -11,6 +11,9 @@ Every input mode resolves contact fields through one path:
 4. Preview (``--dry-run``), or validate and save.
 
 ``--explicit`` keeps its strict positional behaviour and skips steps 1 to 3.
+
+Before any of this, command-line tokens that are options in the wrong place
+(``--`` or ``--dry-run`` in the text, ``--last --dry-run``) are rejected.
 """
 import sys
 from typing import Any, Dict, Iterable, List, Optional
@@ -39,9 +42,59 @@ SCALAR_FLAGS = {
     'company': ('--company',),
 }
 
+# Every flag that takes a value, in usage-text order.
+VALUE_FLAGS = (
+    '--email', *FIRST_NAME_FLAGS, *LAST_NAME_FLAGS, *FULL_NAME_FLAGS,
+    '--phone', '--title', '--company', *WEBSITE_FLAGS, '--linkedin',
+)
+
+# Positional arguments that hold contact text from the command line.
+POSITIONAL_KEYS = ('EMAIL', 'NAME', 'COMPANY', 'TITLE', 'TEXT')
+
+NOTHING_SAVED = "nothing was saved"
+
 
 class CliError(Exception):
     """A user-facing error, reported as one line on stderr with exit status 1."""
+
+
+def looks_like_option(token: str) -> bool:
+    """True for ``--``, ``--word``, ``--word=value`` and ``-x`` style tokens.
+
+    A dash followed by a digit (``-555``) or a lone ``-`` is not option-like,
+    and dashes inside a word (``Jean-Luc``, ``555-123-4567``) never are.
+    """
+    return len(token) >= 2 and token[0] == '-' and (token[1] == '-' or token[1].isalpha())
+
+
+def check_option_tokens(args: Dict[str, Any]) -> None:
+    """Reject command-line tokens that are options landing in the wrong place.
+
+    docopt treats ``--`` as the end of options, so every later token, including
+    ``--dry-run``, becomes contact text. A value flag given no value takes the
+    next option as its value (``--last --dry-run``). Either way the user's
+    intent is lost, so refuse rather than save. Text read from the clipboard
+    or stdin is not checked: signatures legitimately contain ``--`` lines.
+
+    Raises:
+        CliError: naming the first offending token.
+    """
+    for flag in VALUE_FLAGS:
+        value = args.get(flag)
+        if isinstance(value, str) and looks_like_option(value.strip()):
+            raise CliError(f"{flag} needs a value but got the option '{value.strip()}'; {NOTHING_SAVED}")
+
+    for key in POSITIONAL_KEYS:
+        value = args.get(key)
+        tokens = value if isinstance(value, list) else [value]
+        for token in tokens:
+            if not isinstance(token, str):
+                continue
+            token = token.strip()
+            if token == '--':
+                raise CliError(f"'--' is not allowed in contact text; {NOTHING_SAVED}")
+            if looks_like_option(token):
+                raise CliError(f"'{token}' looks like an option, not contact text; {NOTHING_SAVED}")
 
 
 def parse_auto(arguments):
@@ -211,6 +264,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = docopt(__doc__, argv=argv, version=__version__)
 
     try:
+        check_option_tokens(args)
         text = None if args.get('--explicit') else read_text(args)
         fields = resolve_fields(args, text)
     except CliError as e:

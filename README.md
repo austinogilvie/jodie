@@ -62,7 +62,8 @@ Text and Flags:
     flag that is set then overrides the parsed value for its field. Websites
     from the text, the website flags and the LinkedIn flag are combined, in
     that order, without duplicates. Explicit positional mode reads only its
-    positional fields.
+    positional fields. Contact text and flag values cannot start with a dash:
+    a '--' or an option such as --dry-run in their place is an error.
 
 Input Modes:
     --paste                             Read contact text from clipboard.
@@ -233,6 +234,7 @@ For convenience, these aliases are supported:
 
 ## Known Limitations
 
+- **Leading dashes**: contact text and flag values on the command line cannot start with a dash. A `--` or an option such as `--dry-run` where text or a value belongs is an error and nothing is saved (`jodie new Jane Doe -- --dry-run`, `--last --dry-run`). Text read with `--paste` or `--stdin` is not checked. Hyphens inside a word (`Jean-Luc`, `555-123-4567`) are fine.
 - **Notes field**: Currently disabled due to macOS entitlement requirements. Will be re-enabled in a future update.
 
 ## License
