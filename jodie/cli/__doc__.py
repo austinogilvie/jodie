@@ -21,7 +21,8 @@ Text and Flags:
     flag that is set then overrides the parsed value for its field. Websites
     from the text, the website flags and the LinkedIn flag are combined, in
     that order, without duplicates. Explicit positional mode reads only its
-    positional fields.
+    positional fields. Contact text and flag values cannot start with a dash:
+    a '--' or an option such as --dry-run in their place is an error.
 
 Input Modes:
     --paste                             Read contact text from clipboard.
