@@ -33,6 +33,13 @@ BUSINESS_TERMS = {
     "co", "co.", "company", "technologies", "technology", "systems", "labs",
     "studio", "studios", "group", "partners", "ventures", "capital"
 }
+# Words that mark an institution. They count like a business term when
+# readings are compared, but, unlike one, they do not stop text from being a
+# name or a title ("Head of School", a person called Bank).
+INSTITUTION_TERMS = {
+    "university", "college", "institute", "school", "academy", "hospital",
+    "clinic", "foundation",
+}
 
 # Seniority words that open a "<seniority> <function>" title such as
 # "VP Engineering". Longer alternatives come first so they win the match.
@@ -127,6 +134,101 @@ AMBIGUOUS_IN_COMPANY = FUNCTION_WORDS | AMBIGUOUS_NAME_TITLES | {
     "associate", "advisor", "consultant", "specialist", "coordinator",
     "representative",
 }
+
+
+# Nouns that name a role when they stand alone as one fragment ("Investor",
+# "Captain"). Unlike ``TitleParser.COMMON_TITLES`` they are not searched for
+# inside longer text, so a company such as "Captain Cook Foods" stays whole.
+ROLE_NOUNS = {
+    "investor", "advisor", "adviser", "consultant", "professor", "lecturer",
+    "captain", "attorney", "lawyer", "doctor", "physician", "surgeon", "nurse",
+    "dentist", "architect", "designer", "developer", "engineer", "analyst",
+    "recruiter", "broker", "agent", "realtor", "journalist", "editor",
+    "writer", "producer", "photographer", "teacher", "coach", "owner",
+    "operator", "partner", "principal", "associate", "fellow", "student",
+    "intern", "volunteer", "freelancer", "contractor", "author", "researcher",
+    "scientist", "therapist", "accountant", "trader", "banker", "chef",
+    "pilot", "pharmacist", "veterinarian", "entrepreneur", "chairman",
+    "chairwoman", "chair", "trustee", "treasurer", "organizer", "organiser",
+}
+# A capitalised word with one of these endings reads as a profession
+# ("Dermatologist", "Electrician", "Cinematographer", "Psychiatrist"). Weaker
+# than the vocabulary: see ``role_word_grade``.
+PROFESSION_SUFFIXES = ("ologist", "ician", "ographer", "iatrist")
+
+# Letters after a name ("Jane Doe, MD"): never a name, a title or a company.
+CREDENTIALS = {
+    "phd", "md", "mba", "cpa", "esq", "jd", "dds", "dmd", "rn", "pe", "cfa",
+    "cfp", "msc", "ms", "ma", "ba", "bs", "bsc", "dvm", "lcsw", "pmp", "od",
+    "do", "np", "pharmd", "edd", "dphil", "mph", "msw", "llm", "llb", "facs",
+    "aia", "leed", "ap", "cissp", "mfa", "med", "psyd", "dnp", "aprn",
+}
+
+_ZIP_TAIL = re.compile(
+    r"(?:^|,)[^,]*,?\s*\b[A-Z]{2}\.?,?\s+\d{5}(?:-\d{4})?(?:,?\s*(?:USA|US|U\.S\.A?\.?|United States))?\s*$"
+)
+_STREET_WORDS = (
+    r"street|st|avenue|ave|road|rd|boulevard|blvd|drive|dr|lane|ln|way|place|pl"
+    r"|court|ct|parkway|pkwy|highway|hwy|square|sq|terrace|circle|suite|ste|floor|fl"
+)
+_STREET_LINE = re.compile(
+    rf"^(?:\d+[A-Za-z]?(?:-\d+)?\s+\S.*\b(?:{_STREET_WORDS})\b\.?.*"
+    r"|(?:p\.?\s*o\.?\s*box|suite|ste\.?|floor|room|rm\.?|bldg\.?|building|unit|apt\.?)\s+#?\w*\d\w*.*)$",
+    re.IGNORECASE,
+)
+# Last word of a line that names a building; such a line is part of the
+# address when it sits directly above one.
+BUILDING_WORDS = {
+    "hall", "building", "bldg", "tower", "towers", "center", "centre", "plaza",
+    "campus", "floor", "house", "annex", "pavilion", "complex", "block", "wing",
+}
+
+
+def strip_address(text: str) -> str:
+    """Remove a postal address from one line; "" when the line is only that.
+
+    A line that ends in a state and ZIP code loses its last two comma parts
+    (``Acme Inc, Austin, TX 78701`` keeps ``Acme Inc``). A street line
+    (``100 Main Street``, ``Suite 400``, ``PO Box 12``) is dropped whole.
+    """
+    tail = _ZIP_TAIL.search(text)
+    if tail:
+        text = text[:tail.start()].strip(" ,")
+    if text and _STREET_LINE.match(text):
+        return ""
+    return text
+
+
+def is_building_line(text: str) -> bool:
+    """True for a short line that ends in a building word (``Watkins Hall``)."""
+    words = text.split()
+    return 1 < len(words) <= 5 and _normalize_word(words[-1]) in BUILDING_WORDS
+
+
+def is_credentials(text: str) -> bool:
+    """True when every word of ``text`` is a credential (``Ph.D.``, ``MD MBA``)."""
+    words = [re.sub(r"[^a-z]", "", word.lower()) for word in text.split()]
+    return bool(words) and all(word in CREDENTIALS for word in words)
+
+
+def role_word_grade(text: str) -> int:
+    """How strongly a one-word fragment reads as a role: 2, 1 or 0.
+
+    2 for a word of ``ROLE_NOUNS``; 1 for a capitalised word with a
+    profession ending (weak: any other evidence about the word wins); 0
+    otherwise, and for anything longer than one word.
+    """
+    word = text.strip()
+    if len(word.split()) != 1:
+        return 0
+    lowered = _normalize_word(word)
+    if lowered in BUSINESS_TERMS:
+        return 0
+    if lowered in ROLE_NOUNS:
+        return 2
+    if word[:1].isupper() and word.isalpha() and len(lowered) >= 8 and lowered.endswith(PROFESSION_SUFFIXES):
+        return 1
+    return 0
 
 
 def parse_contact_fields(arguments: Any) -> Dict[str, Any]:
@@ -319,26 +421,93 @@ def _usable_company_text(text: str) -> bool:
     return not BARE_DOMAIN.match(text)
 
 
-def _normalize_arguments(arguments: Any) -> List[Tuple[str, str]]:
+_QUOTED_SPAN = re.compile(
+    r"(?<!\w)(?:\"([^\"]+)\"|'([^']+)'|\u201c([^\u201d]+)\u201d|\u2018([^\u2019]+)\u2019)(?!\w)"
+)
+_DOUBLE_QUOTES = re.compile("[\"\u201c\u201d\u00ab\u00bb]")
+_STRAY_SINGLE_QUOTE = re.compile(r"(?<![A-Za-z0-9])['\u2018\u2019`]|['\u2018\u2019`](?![A-Za-z0-9])")
+
+
+def _drop_stray_quotes(text: str) -> str:
+    """Remove quote characters; an apostrophe inside a word (``O'Brien``) stays."""
+    return _STRAY_SINGLE_QUOTE.sub("", _DOUBLE_QUOTES.sub("", text)).strip()
+
+
+def _is_nickname_line(line: str) -> bool:
+    """True for a name with one quoted nickname inside it: ``Jane "JD" Doe``."""
+    spans = list(_QUOTED_SPAN.finditer(line))
+    if len(spans) != 1 or spans[0].group(1) is None:
+        return False
+    span = spans[0]
+    before, after = line[:span.start()].split(), line[span.end():].split()
+    plain = all(word.replace("-", "").replace(".", "").isalpha() for word in before + after)
+    return (
+        len(span.group(1).split()) == 1 and bool(before) and bool(after) and plain
+        and len(before) + len(after) <= 4
+    )
+
+
+def _split_quoted(line: str) -> List[Tuple[str, bool]]:
+    """Split one line at balanced quoted spans: ``(text, was quoted)`` pairs.
+
+    A quoted span inside an argument is grouping done by the caller (a whole
+    command line pasted as one string), so it becomes a piece of its own. A
+    single word in straight double quotes inside a short run of plain words
+    is a nickname (``Jane "JD" Doe``) and stays where it is.
+    """
+    spans = list(_QUOTED_SPAN.finditer(line))
+    if not spans:
+        return [(line, False)]
+    if _is_nickname_line(line):
+        return [(line, False)]
+    pieces: List[Tuple[str, bool]] = []
+    position = 0
+    for span in spans:
+        pieces.append((line[position:span.start()], False))
+        pieces.append((next(group for group in span.groups() if group is not None), True))
+        position = span.end()
+    pieces.append((line[position:], False))
+    return [(text.strip(), quoted) for text, quoted in pieces if text.strip()]
+
+
+def _normalize_arguments(arguments: Any) -> List[Tuple[str, str, bool]]:
     """Split the input into segments: one per argument, and per line inside it.
 
-    Returns ``(text, boundary)`` pairs; ``boundary`` is ``"argument"`` for the
-    first line of an argument and ``"line"`` for each later line of the same
-    argument (a pasted block or a multi-line shell string).
+    Returns ``(text, boundary, partial)`` triples. ``boundary`` is
+    ``"argument"`` for the first line of an argument and ``"line"`` for each
+    later line of the same argument (a pasted block or a multi-line shell
+    string). A balanced quoted span inside a line is a segment of its own,
+    with boundary ``"argument"``, exactly as if the caller had passed it
+    separately; the text around it is ``partial`` (not a whole argument).
+    Quote characters never reach a segment, apart from an apostrophe inside
+    a word and the quotes of a nickname.
     """
     if arguments is None:
         return []
     if isinstance(arguments, str):
         arguments = [arguments]
 
-    segments: List[Tuple[str, str]] = []
+    segments: List[Tuple[str, str, bool]] = []
     for arg in arguments:
         boundary = "argument"
         for line in str(arg).splitlines():
             cleaned = _strip_wrapping_quotes(line.strip())
-            if cleaned:
-                segments.append((cleaned, boundary))
-                boundary = "line"
+            if not cleaned:
+                continue
+            pieces = _split_quoted(cleaned)
+            if len(pieces) == 1 and not pieces[0][1]:
+                text = cleaned if _is_nickname_line(cleaned) else _drop_stray_quotes(cleaned)
+                if text:
+                    segments.append((text, boundary, False))
+                    boundary = "line"
+                continue
+            for text, quoted in pieces:
+                text = _drop_stray_quotes(text)
+                if not text:
+                    continue
+                segments.append((text, "argument" if quoted else boundary, not quoted))
+                boundary = "cut"
+            boundary = "line"
     return segments
 
 

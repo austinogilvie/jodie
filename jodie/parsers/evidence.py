@@ -35,6 +35,7 @@ __all__ = [
     "PRIMARY_PATTERNS",
     "SHARED_HANDLES",
     "TWO_PART_SUFFIXES",
+    "MIN_DOMAIN_PREFIX",
     "LEGAL_SUFFIXES",
     "PROPERNAMES_PATH",
     "align_handle",
@@ -221,6 +222,12 @@ def _initial_variants(words: List[_Word], start: int, stop: int) -> List[List[_P
     variants = [[(ch, frozenset(), every.upper() if i == 0 else "") for i, ch in enumerate(every)]]
     if len(part) > 1:
         variants.append([(every[0], frozenset(), every[0].upper())])
+    # A hyphenated word may give one initial per part ("Jean-Luc" -> "jl").
+    parts = "".join(
+        w.letters[0] + "".join(w.letters[offset] for offset in sorted(w.soft)) for w in part
+    )
+    if parts != every:
+        variants.append([(ch, frozenset(), parts.upper() if i == 0 else "") for i, ch in enumerate(parts)])
     return variants
 
 
@@ -263,7 +270,10 @@ def align_handle(handle: str, name_words: NameWords) -> List[Alignment]:
 
     Matching is exact: the handle must equal a concatenation of whole name
     words and initials, and every separator in the handle must sit between
-    two pieces. There is no substring or nickname search (``bill`` does not
+    two pieces. One-letter name words (a middle initial, ``Derek A. Fay``) may
+    be left out of the handle: the name is also aligned without them, and the
+    initial then belongs to the family side of any split (``Derek | A. Fay``).
+    There is no substring or nickname search (``bill`` does not
     match ``William``, ``mark`` does not match ``Markham``), and a handle made
     only of initials (``jd``) is not a fit. Shared mailboxes
     (``is_shared_handle``) align with nothing.
@@ -292,10 +302,46 @@ def align_handle(handle: str, name_words: NameWords) -> List[Alignment]:
         return []
     shown = handle.split("@", 1)[0].lower() if handle else ""
     words = _prepare_words(name_words)
-    n = len(words)
-    if n == 0 or any(not w.letters for w in words):
+    if not words or any(not w.letters for w in words):
         return []
 
+    found = _align(shown, letters, separators, words)
+
+    # Middle initials are usually left out of a handle ("Derek A. Fay" is
+    # derek.fay or dfay): align again with one-letter words dropped.
+    kept = [index for index, w in enumerate(words) if len(w.letters) > 1]
+    if 2 <= len(kept) < len(words):
+        total = len(words)
+        fits = _align(shown, letters, separators, [words[index] for index in kept])
+        if any(fit.kind == "full" for fit in fits):
+            # The initial goes with the family name, whatever a fit that
+            # spells it out would say.
+            found = [fit for fit in found if not fit.implies_split]
+
+        def widen(span: Optional[IndexRange], boundary: int) -> Optional[IndexRange]:
+            if span is None:
+                return None
+            return (0, boundary) if span[0] == 0 else (boundary, total)
+
+        for fit in fits:
+            if fit.kind == "word":
+                remapped = Alignment(fit.kind, fit.pattern, None, None, fit.detail, kept[fit.word])
+            else:
+                first = fit.given if fit.given is not None and fit.given[0] == 0 else fit.family
+                boundary = kept[first[1] - 1] + 1 if first is not None else 0
+                remapped = Alignment(
+                    fit.kind, fit.pattern, widen(fit.given, boundary), widen(fit.family, boundary),
+                    fit.detail,
+                )
+            if remapped not in found:
+                found.append(remapped)
+        found.sort(key=lambda fit: fit.kind != "full")
+    return found
+
+
+def _align(shown: str, letters: str, separators: FrozenSet[int], words: List[_Word]) -> List[Alignment]:
+    """Every fit of the normalised handle against ``words``, all of them used."""
+    n = len(words)
     found: List[Alignment] = []
 
     def add(kind: str, pattern: str, given: Optional[IndexRange],
@@ -431,6 +477,11 @@ LEGAL_SUFFIXES: FrozenSet[str] = frozenset({
 })
 
 
+# A company fragment this long (letters and digits, legal suffixes removed)
+# also matches a domain label it is a prefix of.
+MIN_DOMAIN_PREFIX = 4
+
+
 def _domain_of(domain: str) -> str:
     domain = (domain or "").strip().lower().rstrip(".")
     if "@" in domain:
@@ -485,8 +536,12 @@ def match_domain(domain: str, fragment: str, name_words: Optional[NameWords] = N
        suffixes are removed, when that word has three or more letters
        (``Acme Rockets`` -> ``acme``).
 
-    Words are compared whole: ``Ac`` does not match ``acme`` and ``Rockets``
-    alone does not match ``acmerockets``. A webmail domain or a domain with no
+    4. a prefix of the label: the fragment's words joined, legal suffixes
+       removed, when that is ``MIN_DOMAIN_PREFIX`` (four) letters or digits or
+       more (``Delta-V`` and ``deltavcapital``, ``Acme`` and ``acmerockets``).
+
+    Shorter text is compared whole: ``Ac`` does not match ``acme``, and
+    ``Rockets`` alone does not match ``acmerockets`` (not at the start). A webmail domain or a domain with no
     registrable label never matches. When ``name_words`` is given and the
     domain is the person's own (``is_personal_domain``), nothing matches.
     """
@@ -499,9 +554,12 @@ def match_domain(domain: str, fragment: str, name_words: Optional[NameWords] = N
     core = [w for w in words if w not in LEGAL_SUFFIXES]
     if not core:
         return False
-    if label == "".join(core) or label == "".join(words):
+    joined = "".join(core)
+    if label == joined or label == "".join(words):
         return True
-    return len(core) <= 3 and len(core[0]) >= 3 and label == core[0]
+    if len(core) <= 3 and len(core[0]) >= 3 and label == core[0]:
+        return True
+    return len(joined) >= MIN_DOMAIN_PREFIX and label.startswith(joined)
 
 
 def is_personal_domain(domain: str, name_words: NameWords) -> bool:

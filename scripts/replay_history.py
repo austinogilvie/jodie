@@ -13,7 +13,10 @@ does not split is skipped. An invocation is a command name from
 after the command is dropped, and ``jodie`` itself counts only with ``new``.
 Known flags and their values (read from ``jodie/cli/__doc__.py``) are set
 aside; the rest is the positional text, which is what the parsers receive.
-Invocations are deduplicated on their text and field flags.
+Invocations are deduplicated on their text and field flags. Inside an
+argument, a literal backslash-n or backslash-t (how history files show a
+multi-line argument) becomes a real line break or tab before either parser
+sees it.
 
 The parsers are given as ``module:function`` (``--old`` and ``--new``); both
 default to ``jodie.parsers.extractor:parse_contact_fields``. Each is called
@@ -151,6 +154,20 @@ def split_flags(arguments: List[str], aliases: Dict[str, str],
     return positional, field_flags, mode_flags
 
 
+_ESCAPES = {"\\n": "\n", "\\r": "\n", "\\t": "\t"}
+_ESCAPE = re.compile(r"\\[nrt]")
+
+
+def unescape(text: str) -> str:
+    """Turn the two characters backslash-n (and backslash-t) into a real line break (tab).
+
+    Shell history shows a multi-line argument on one line, with each line
+    break written as a backslash and an ``n``. Replayed as typed, a pasted
+    signature would reach the parsers as one long line.
+    """
+    return _ESCAPE.sub(lambda match: _ESCAPES[match.group(0)], text)
+
+
 def read_invocations(lines: Iterable[str], command_names: Sequence[str]) -> Tuple[int, List[Tuple[List[str], Dict[str, str]]]]:
     """Return ``(invocations seen, distinct (text, field flags) pairs)``."""
     aliases, takes_value = known_flags()
@@ -166,6 +183,8 @@ def read_invocations(lines: Iterable[str], command_names: Sequence[str]) -> Tupl
         positional, field_flags, mode_flags = split_flags(arguments, aliases, takes_value)
         if not positional or {"--explicit", "--paste", "--stdin"} & set(mode_flags):
             continue
+        positional = [unescape(argument) for argument in positional]
+        field_flags = {name: unescape(value) for name, value in field_flags.items()}
         seen += 1
         key = (tuple(positional), tuple(sorted(field_flags.items())))
         distinct.setdefault(key, (positional, field_flags))

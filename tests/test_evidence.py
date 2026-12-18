@@ -238,7 +238,16 @@ def test_is_webmail(domain, webmail):
     ("acme.example.com", "Rockets Acme", False),         # not the first word
     ("acme.example.com", "Ac", False),                   # no partial words
     ("acme.example.com", "Acmeco", False),
-    ("northwindlabs.example", "Northwind", False),
+    ("northwindlabs.example", "Northwind", True),        # rule 4: prefix of the label
+    ("deltavcapital.example", "Delta-V", True),
+    ("deltavcapital.example", "Delta V, LLC", True),
+    ("deltavcapital.example", "Delt", True),             # four letters: the shortest prefix
+    ("deltavcapital.example", "Del", False),
+    ("deltavcapital.example", "Capital", False),         # not at the start
+    ("deltavcapital.example", "Delta Ventures", False),
+    ("yamdermatology.example", "Yam Dermatology", True),
+    ("acmerockets.example", "Acme", True),
+    ("acme.example.com", "Acme Rockets Group International", False),
     ("northwindlabs.example", "Labs", False),
     ("acme.example.com", "Inc", False),
     ("acme.example.com", "", False),
@@ -317,3 +326,47 @@ def test_given_names_missing_file_is_empty(tmp_path, monkeypatch):
 def test_given_names_unreadable_path_is_empty(tmp_path, monkeypatch):
     monkeypatch.setattr(evidence, "PROPERNAMES_PATH", str(tmp_path))  # a directory
     assert given_names() == frozenset()
+
+
+# --- middle initials (review of #18) --------------------------------------------------
+
+DEREK = ["Derek", "A.", "Fay"]
+
+
+@pytest.mark.parametrize("handle, pattern, detail", [
+    ("derek.fay", "given.family", "derek.fay = Derek + Fay"),
+    ("derekfay", "givenfamily", "derekfay = Derek + Fay"),
+    ("dfay", "initial+family", "dfay = D + Fay"),
+])
+def test_middle_initial_may_be_left_out_of_the_handle(handle, pattern, detail):
+    fits = align_handle(handle, DEREK)
+    assert fits and fits[0].kind == "full"
+    assert (fits[0].pattern, fits[0].detail) == (pattern, detail)
+    # The initial goes with the family name: Derek | A. Fay.
+    split = handle_split(handle, DEREK, keep_order=True)
+    assert split is not None and split.split == ((0, 1), (1, 3))
+
+
+def test_middle_initial_spelled_out_in_the_handle_still_fits():
+    assert any(fit.kind == "full" for fit in align_handle("derek.a.fay", DEREK))
+    assert any(fit.kind == "full" for fit in align_handle("dafay", DEREK))
+
+
+def test_middle_initial_word_fits_keep_their_index():
+    assert [(fit.kind, fit.word) for fit in align_handle("fay", DEREK)] == [("word", 2)]
+    assert [(fit.kind, fit.word) for fit in align_handle("derek", DEREK)] == [("word", 0)]
+
+
+def test_family_first_handle_with_a_middle_initial():
+    split = handle_split("fay.derek", DEREK)
+    assert split is not None and split.pattern == "given.family"
+    assert split.split == ((1, 3), (0, 1))
+
+
+def test_initials_are_dropped_only_when_two_words_remain():
+    assert align_handle("jane", ["Jane", "D."]) == align_handle("jane", ["Jane", "D"])
+    assert [fit.kind for fit in align_handle("jane", ["Jane", "D."])] == ["word"]
+    assert align_handle("sunny", DEREK) == []
+    # A name without initials is aligned exactly as before.
+    assert [fit.pattern for fit in align_handle("jane.doe", ["Jane", "Doe"])] == [
+        "given.family", "family.given"]

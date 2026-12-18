@@ -161,4 +161,38 @@ CONTACTS = (
        ["Yuki Tanaka", "Globex", "yuki@globex.example.com", "(212) 555-0142",
         "https://globex.example.com"],
        "Yuki", "Tanaka", "Globex", email="yuki@globex.example.com"),
+
+    # ---- Shapes found by replaying a history (review of #18) -------------------
+    _c("r-signature-middle-initial",
+       ["derek.fay@ucr.example\ndfay@fastmail.fm\n\n\nDerek A. Fay, Ph.D.\n"
+        "Associate Professor\nDepartment of Anthropology\n"
+        "University of California, Riverside\nWatkins Hall\nRiverside, CA 92521-0418"],
+       "Derek", "A. Fay", "University of California, Riverside", "Associate Professor",
+       email="derek.fay@ucr.example"),
+    _c("r-role-word-prefix-domain",
+       ["Nina Shaw", "nina@deltavcapital.example", "https://www.linkedin.com/in/nina-shaw/",
+        "Investor", "Delta-V"],
+       "Nina", "Shaw", "Delta-V", "Investor", email="nina@deltavcapital.example"),
+    _c("r-role-word-webmail", ["Nina Shaw", "nina@gmail.com", "Investor", "Acme"],
+       "Nina", "Shaw", "Acme", "Investor", email="nina@gmail.com"),
+    _c("r-role-word-inferred-company", ["Jean-Luc Picard", "jlpicard@starfleet.example", "Captain"],
+       "Jean-Luc", "Picard", "Starfleet", "Captain", email="jlpicard@starfleet.example"),
+    _c("r-signature-profession",
+       ["Tara Yam, MD\nDermatologist\nYam Dermatology\ndr.tara.yam@yamdermatology.example\n"
+        "https://yamdermatology.example/\n"],
+       "Tara", "Yam", "Yam Dermatology", "Dermatologist",
+       email="dr.tara.yam@yamdermatology.example"),
+    _c("r-quoted-span-in-one-argument",
+       ["Molly Hoff molly@sixthirty.example https://linkedin.com/in/mollyhoff +1.314.555.0132 "
+        "'Director of Corporate Partnerships'"],
+       "Molly", "Hoff", "Sixthirty", "Director of Corporate Partnerships",
+       email="molly@sixthirty.example"),
+    _c("r-title-with-commas-at",
+       ["Kevin Merr", "kevin@onefootprod.example",
+        "Director, Theatre, Broadcast Entertainment at One Foot Productions"],
+       "Kevin", "Merr", "One Foot Productions", "Director, Theatre, Broadcast Entertainment",
+       email="kevin@onefootprod.example"),
+    _c("r-family-or-company-work-domain", ["Maria del Carmen", "Ruiz", "maria@acme.example.com"],
+       "Maria del Carmen", "Ruiz", "Acme", email="maria@acme.example.com",
+       expect_ambiguous=True, spec="review of #18: tier 8 compares readings with the same name"),
 )

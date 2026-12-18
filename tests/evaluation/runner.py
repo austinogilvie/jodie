@@ -38,6 +38,24 @@ def parse_current(args: List[str], flags: Dict[str, str]) -> Tuple[Dict[str, Any
     return outcome.best.fields, outcome.is_ambiguous
 
 
+def tier_current(args: List[str], flags: Dict[str, str]) -> Optional[str]:
+    """The tier that decided today's parser's answer (see ``deciding_tier``)."""
+    from jodie.parsers.interpreter import deciding_tier
+
+    return deciding_tier(list(args), dict(flags))
+
+
+# Rows of the "decided by" table, in this order; tiers come from the parser.
+DECIDED_ROWS = ("1a", "1b", "2", "3", "4", "5", "6", "7", "8", "order", "ambiguous", "only reading")
+DECIDED_LABELS = {
+    "1a": "handle explained by the whole name", "1b": "handle equals one name word",
+    "2": "company matches the domain", "3": "title phrase", "4": "grouping",
+    "5": "name and company shape", "6": "given-names list", "7": "fewer fragments left over",
+    "8": "stated company over inferred", "order": "level; typed order",
+    "ambiguous": "level; reported as ambiguous", "only reading": "no other contact to compare",
+}
+
+
 def adapt(result: Any) -> Tuple[Fields, bool]:
     """Turn a parser result into ``(scored fields, is_ambiguous)``.
 
@@ -131,13 +149,23 @@ class Report:
     ambiguities: int = 0               # orders where the parser reported one
     ambiguities_expected: int = 0      # ... on contacts expected to be ambiguous
     ambiguities_missed: int = 0        # expected-ambiguous orders with none reported
+    # Runs decided at each tier: the first tier where the best reading beats
+    # the runner-up. Empty for a parser that cannot say.
+    tier_decided: Dict[str, int] = field(default_factory=dict)
     results: List[ContactResult] = field(default_factory=list)
     failures: List[Failure] = field(default_factory=list)
 
 
+TierFn = Callable[[List[str], Dict[str, str]], Optional[str]]
+
+
 def evaluate(parse_fn: ParseFn, contacts: Sequence[EvalContact] = CONTACTS,
-             max_orders: int = 24) -> Report:
+             max_orders: int = 24, tier_fn: Optional[TierFn] = None) -> Report:
     """Run ``parse_fn`` over ``contacts`` in up to ``max_orders`` orders each.
+
+    ``tier_fn(args, flags)`` names the tier that decided a run; it defaults to
+    ``tier_current`` when ``parse_fn`` is ``parse_current`` and is otherwise
+    off, so a parser without tiers gets no "decided by" table.
 
     Returns a ``Report`` with per-field correct/wrong counts over every
     (contact, order) run, the number of fully correct runs, contacts correct
@@ -145,6 +173,8 @@ def evaluate(parse_fn: ParseFn, contacts: Sequence[EvalContact] = CONTACTS,
     ambiguity counts and one ``Failure`` per run with a wrong field.
     """
     report = Report()
+    if tier_fn is None and parse_fn is parse_current:
+        tier_fn = tier_current
     for contact in contacts:
         orders = select_orders(contact, max_orders)
         outputs = set()
@@ -161,6 +191,9 @@ def evaluate(parse_fn: ParseFn, contacts: Sequence[EvalContact] = CONTACTS,
                     score.correct += 1
             if ambiguous:
                 ambiguous_orders += 1
+            if tier_fn is not None:
+                decided = tier_fn(list(args), dict(contact.flags)) or "only reading"
+                report.tier_decided[decided] = report.tier_decided.get(decided, 0) + 1
             if wrong:
                 report.failures.append(Failure(contact.id, args, wrong, ambiguous))
             else:
@@ -206,6 +239,14 @@ def format_report(report: Report, examples: int = 1) -> str:
     for name in FIELDS:
         score = report.fields[name]
         lines.append(f"{name:<12} {score.correct:>8} {score.wrong:>8}")
+
+    if report.tier_decided:
+        lines += ["", "decided by (first tier where the best reading beats the runner-up):"]
+        rows = list(DECIDED_ROWS) + sorted(set(report.tier_decided) - set(DECIDED_ROWS))
+        for row in rows:
+            count = report.tier_decided.get(row, 0)
+            label = DECIDED_LABELS.get(row, "")
+            lines.append(f"  {row:<13}{count:>5}  {label}".rstrip())
 
     failing = [r for r in report.results if r.correct_orders < r.orders]
     if failing:

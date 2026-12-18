@@ -80,6 +80,64 @@ def test_replay_history(tmp_path):
     assert sorted(p.name for p in tmp_path.iterdir()) == before
 
 
+def line_count_parser(arguments):
+    """A stand-in parser that reports how many lines its arguments hold."""
+    lines = [line for argument in arguments for line in argument.splitlines()]
+    return {"first_name": f"{len(arguments)} arguments", "last_name": f"{len(lines)} lines",
+            "company": lines[-1]}
+
+
+def test_backslash_n_in_history_becomes_a_line_break(tmp_path):
+    """History shows a multi-line argument with a literal backslash-n; both parsers get real lines."""
+    old_tree = tmp_path / "old"
+    package = old_tree / "jodie" / "parsers"
+    package.mkdir(parents=True)
+    (old_tree / "jodie" / "__init__.py").write_text("", encoding="utf-8")
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "extractor.py").write_text(
+        "def parse_contact_fields(arguments):\n"
+        "    lines = [line for argument in arguments for line in argument.splitlines()]\n"
+        "    return {'first_name': 'old', 'last_name': '%d lines' % len(lines), 'company': lines[-1]}\n",
+        encoding="utf-8",
+    )
+    history = tmp_path / "history.txt"
+    history.write_text(
+        'jodie new "Jane Doe\\nEngineer\\tPlatform\\nAcme Labs\\njane@acme.example.com"\n'
+        "jodie new 'Karen Jacobsen\\nGlobex' --company 'Globex\\nInc'\n",
+        encoding="utf-8",
+    )
+    assert "\\n" in history.read_text(encoding="utf-8")      # two characters, as in a history file
+
+    result = _run(history, "--old-root", str(old_tree),
+                  "--new", "tests.test_replay_history:line_count_parser")
+    assert result.returncode == 0, result.stderr
+    out = result.stdout
+    assert "2 invocations, 2 distinct, 2 differ" in out
+    # Both parsers saw four lines in one argument, and a real tab.
+    assert "first_name: 'old' -> '1 arguments'" in out
+    assert "last_name: '4 lines' -> '4 lines'" not in out      # equal values are not printed
+    assert "last_name:" not in out
+    assert "company:" not in out
+    # The current parser reads the lines as a signature.
+    parsed = _run(history, "--old-root", str(old_tree))
+    assert parsed.returncode == 0, parsed.stderr
+    assert "first_name: 'old' -> 'Jane'" in parsed.stdout
+    assert "last_name: '4 lines' -> 'Doe'" in parsed.stdout
+    assert "company: 'jane@acme.example.com' -> 'Acme Labs'" in parsed.stdout
+    assert "last_name: '2 lines' -> 'Jacobsen'" in parsed.stdout
+
+
+def test_unescape():
+    sys.path.insert(0, str(ROOT / "scripts"))
+    try:
+        import replay_history
+    finally:
+        sys.path.pop(0)
+    assert replay_history.unescape("Jane Doe\\nAcme\\tLabs") == "Jane Doe\nAcme\tLabs"
+    assert replay_history.unescape("C:\\new") == "C:\new"       # documented: every backslash-n converts
+    assert replay_history.unescape("plain") == "plain"
+
+
 def test_replay_against_another_source_tree(tmp_path):
     """``--old-root`` runs the old parser from a different checkout, in a child process."""
     old_tree = tmp_path / "old"

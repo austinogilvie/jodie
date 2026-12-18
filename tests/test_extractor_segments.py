@@ -148,7 +148,8 @@ def test_other_leftover_arguments_are_dropped_not_appended():
 def test_untouched_argument_preferred_over_leftover_of_title_argument():
     fields = parse_contact_fields(["Jane Doe", "jane@example.com", "Director of Sales, EMEA", "Acme"])
 
-    assert fields["job_title"] == "Director of Sales"
+    # The comma part joins the title: the company is the argument of its own.
+    assert fields["job_title"] == "Director of Sales, EMEA"
     assert fields["company"] == "Acme"
 
 
@@ -470,7 +471,7 @@ def test_title_and_company_that_share_words(arguments, first, last, title, compa
     [
         ("Jane Doe\nVP, Engineering | Acme Corp\njane@example.com", "VP, Engineering", "Acme Corp"),
         ("Jane Doe\nSenior Director of Sales, EMEA\nNorthwind Labs\njane@example.com",
-         "Senior Director of Sales", "Northwind Labs"),
+         "Senior Director of Sales, EMEA", "Northwind Labs"),
     ],
 )
 def test_signature_title_lines_next_to_company(text, title, company):

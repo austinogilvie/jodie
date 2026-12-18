@@ -4,19 +4,24 @@
 
 ``parse_contact`` reads arguments, pasted text and piped text the same way:
 
-1. **Atoms.** Emails, URLs and the phone number are cut out first.
+1. **Atoms.** Postal address lines are set aside; emails, URLs and the phone
+   number are cut out first.
 2. **Fragments.** What is left is split at argument boundaries, line breaks,
-   commas, ``|``, dashes and `` at ``. Each ``Fragment`` remembers the argument
-   or line it came from and the separator in front of it.
+   quoted spans inside an argument, commas, ``|``, dashes and `` at ``. Each
+   ``Fragment`` remembers the argument or line it came from and the separator
+   in front of it.
 3. **Readings.** A reading assigns the fragments to a title, the person's
-   name, a company, or nothing. Hard filters keep the set small: sign-offs and
-   field labels are never assigned, a name must be plausible as a name, a
-   title must be a phrase the vocabulary recognises. Flags are constraints: a
+   name, a company, or nothing. Hard filters keep the set small: sign-offs,
+   field labels, address lines and credentials after a name are never
+   assigned, a name must be plausible as a name, a title must be a phrase
+   the vocabulary recognises or a single role word. Flags are constraints: a
    flagged field is closed, and a fragment that restates a flagged value is
    consumed before readings are built.
 4. **Tiers.** Readings are compared by ``Tiers``, a tuple with one element
    per tier of the spec (1a, 1b, 2 ... 8), compared element by element. There
-   are no weights and nothing is added up across tiers.
+   are no weights and nothing is added up across tiers. Tier 8 (a stated
+   company over one inferred from the domain) compares only readings that
+   give the person the same name.
 5. **Outcome.** The best reading, the readings level with it when the input
    is ambiguous, and proposals that are never applied.
 
@@ -45,6 +50,8 @@ from .extractor import (
     EMAIL_PATTERN,
     FIELD_LABELS,
     FRAGMENT_EDGE_CHARS,
+    INSTITUTION_TERMS,
+    MAX_TITLE_WORDS,
     LEADING_SENIORITY,
     NAME_PARTICLES,
     PART_SEPARATOR,
@@ -53,6 +60,7 @@ from .extractor import (
     _all_title_words,
     _clean_fragment,
     _clean_text,
+    _drop_stray_quotes,
     _find_phone_match,
     _find_title_match,
     _is_signoff,
@@ -66,6 +74,10 @@ from .extractor import (
     _title_span_in_company,
     _title_span_in_part,
     _usable_company_text,
+    is_building_line,
+    is_credentials,
+    role_word_grade,
+    strip_address,
 )
 from .parsers import EmailParser, NameParser, PhoneParser, TitleParser, WebsiteParser
 
@@ -78,6 +90,7 @@ __all__ = [
     "ScoredReading",
     "TIER_NAMES",
     "Tiers",
+    "deciding_tier",
     "fragments",
     "parse_contact",
     "rank_readings",
@@ -89,6 +102,7 @@ FIELD_KEYS = (
 )
 
 TWO_WORD_DEFAULT = "two-word text read as a complete name"
+_QUOTE_CHARS = frozenset("\"'`\u201c\u201d\u2018\u2019\u00ab\u00bb")
 
 # Fragments considered for the name and the company. A pasted signature can
 # hold many lines; the ones past this limit are left unassigned.
@@ -220,11 +234,13 @@ class Tiers(NamedTuple):
     handle_word: int    # 1b  the email handle equals one word of the name
     domain: int         # 2   the company fragment matches the email or website domain
     title_phrase: int   # 3   2 a whole recognised title phrase, 1 part of one, 0 no title
-    grouping: int       # 4   one-word fragment then name fragment read as given, family
+    grouping: int       # 4   1 one-word fragment then name fragment read as given, family;
+                        #     -1 two one-word arguments read as the name after a two-word name argument
     shape: int          # 5   name shape (complete two-word > given and family > one part), then business term
     names_list: int     # 6   the name's first word is in the given-names list
     kept: int           # 7   minus the number of fragments left unassigned
-    stated: int         # 8   0 when the company is inferred from the domain alone
+    stated: int         # 8   0 when the company is inferred from the domain alone although a
+                        #     reading with the same name, level on tiers 1a-7, states one
 
 
 TIER_NAMES = ("1a", "1b", "2", "3", "4", "5", "6", "7", "8")
@@ -297,12 +313,28 @@ def _bare_word(text: str) -> bool:
     )
 
 
+def _is_campus(institution: str, part: str) -> bool:
+    """True for ``University of California`` followed by ``Riverside``."""
+    head = [_normalize_word(word) for word in institution.split()]
+    words = part.split()
+    return (
+        "of" in head
+        and bool(set(head) & INSTITUTION_TERMS)
+        and 1 <= len(words) <= 2
+        and all(word[:1].isupper() and word.replace("-", "").isalpha() for word in words)
+        and not _all_title_words(part)
+        and not _find_title_match(part)
+    )
+
+
 def _split_parts(text: str) -> List[Tuple[str, str]]:
     """Split one piece into ``(part, separator before it)`` at soft separators.
 
-    Two exceptions keep text together: a legal form after a comma stays with
-    the company in front of it (``Rivers Services, LLC``), and an argument
-    that is exactly two plain words around a comma stays whole (``Doe, Jane``).
+    Three exceptions keep text together: a legal form after a comma stays
+    with the company in front of it (``Rivers Services, LLC``), a campus stays
+    with its institution (``University of California, Riverside``), and an
+    argument that is exactly two plain words around a comma stays whole
+    (``Doe, Jane``).
     """
     spans: List[Tuple[int, int, str]] = []
     position, kind = 0, ""
@@ -318,6 +350,8 @@ def _split_parts(text: str) -> List[Tuple[str, str]]:
     for start, end, kind in spans:
         words = [_normalize_word(word) for word in text[start:end].split()]
         if merged and kind == "comma" and words and all(word in _LEGAL_TAIL_WORDS for word in words):
+            merged[-1] = (merged[-1][0], end, merged[-1][2])
+        elif merged and kind == "comma" and _is_campus(text[merged[-1][0]:merged[-1][1]], text[start:end]):
             merged[-1] = (merged[-1][0], end, merged[-1][2])
         else:
             merged.append((start, end, kind))
@@ -352,7 +386,7 @@ def _cut_all(chunks: List[str], pattern: "re.Pattern[str]", found: List[str]) ->
 
 
 def _extract_atoms(
-    segments: List[Tuple[str, str]]
+    segments: List[Tuple[str, str, bool]]
 ) -> Tuple[List[str], List[str], Optional[str], List[_Piece]]:
     """Cut emails, URLs and the first phone number out of the segments.
 
@@ -364,7 +398,7 @@ def _extract_atoms(
     phone: Optional[str] = None
     pieces: List[_Piece] = []
 
-    for source, (text, boundary) in enumerate(segments):
+    for source, (text, boundary, partial) in enumerate(segments):
         chunks = [text]
 
         raw_emails: List[str] = []
@@ -387,7 +421,7 @@ def _extract_atoms(
                     chunks[index:index + 1] = [chunk[:match.start()], chunk[match.end():]]
                     break
 
-        touched = len(chunks) > 1
+        touched = len(chunks) > 1 or partial
         for index, chunk in enumerate(chunks):
             cleaned = _clean_fragment(chunk) if touched else _clean_text(chunk)
             if cleaned:
@@ -406,7 +440,8 @@ class _TitleOption:
 
     title: str
     cover: Tuple[Tuple[int, int, int], ...]   # (piece index, start, end)
-    grade: int = 2                            # 2 whole phrase, 1 inside a longer one
+    grade: int = 2                            # 2 whole phrase, 1 inside a longer one or a weak role word
+    joined: bool = False                      # a title with the comma parts after it
 
     def covers(self, other: "_TitleOption") -> bool:
         """True when ``other`` lies inside this option and is shorter."""
@@ -438,15 +473,23 @@ def _title_options(pieces: List[_Piece]) -> List[_TitleOption]:
     * a phrase that runs across a comma is found in the piece as a whole;
     * adjacent one-word arguments are joined (``VP`` ``Engineering``).
 
-    An option that lies inside a longer one gets grade 1: taking it breaks a
-    recognised phrase.
-    """
-    found: Dict[Tuple[Tuple[int, int, int], ...], str] = {}
+    * a part that is one role word is a title (``Investor``), with grade 1
+      when only its ending says so (``Dermatologist``);
+    * an argument that starts with a title may give the comma parts after it
+      to the title as well (``Director, Theatre, Broadcast Entertainment at
+      One Foot Productions``).
 
-    def add(cover: Tuple[Tuple[int, int, int], ...], raw: str) -> None:
+    An option that lies inside a longer one gets grade 1: taking it breaks a
+    recognised phrase. A joined option does not demote the title it extends;
+    tier 7 prefers it when the parts would otherwise be left over.
+    """
+    found: Dict[Tuple[Tuple[int, int, int], ...], Tuple[str, int, bool]] = {}
+
+    def add(cover: Tuple[Tuple[int, int, int], ...], raw: str, grade: int = 2,
+            joined: bool = False) -> None:
         raw = raw.strip()
         if raw and cover not in found:
-            found[cover] = TitleParser.parse(raw) or raw
+            found[cover] = (TitleParser.parse(raw) or raw, grade, joined)
 
     for index, piece in enumerate(pieces):
         text = piece.text
@@ -471,11 +514,18 @@ def _title_options(pieces: List[_Piece]) -> List[_TitleOption]:
                 ):
                     core, span = span, (0, span[1])
             if not span:
+                role = 0 if company_like else role_word_grade(part)
+                if role:
+                    add(((index, part_start, part_end),), part, grade=role)
                 continue
             start, end = span[0] + part_start, span[1] + part_start
             if not company_like:
                 start, end = _absorb_title_parts(text, spans, part_index, start, end)
             add(((index, start, end),), text[start:end])
+            if not company_like and start == 0:
+                joined_end = _joined_title_end(text, spans, end)
+                if joined_end > end:
+                    add(((index, 0, joined_end),), text[:joined_end], joined=True)
             if core and core != span:
                 add(((index, core[0] + part_start, core[1] + part_start),),
                     text[core[0] + part_start:core[1] + part_start])
@@ -509,14 +559,37 @@ def _title_options(pieces: List[_Piece]) -> List[_TitleOption]:
                         break
         run = []
 
-    options = [_TitleOption(title, cover) for cover, title in found.items()]
+    options = [_TitleOption(title, cover, grade, joined) for cover, (title, grade, joined) in found.items()]
+    whole = [option for option in options if not option.joined]
     graded = [
-        _TitleOption(option.title, option.cover,
-                     1 if any(other.covers(option) for other in options) else 2)
+        option if option.joined or not any(other.covers(option) for other in whole)
+        else _TitleOption(option.title, option.cover, 1)
         for option in options
     ]
     graded.sort(key=lambda option: (-option.grade, -len(option.title.split()), option.cover))
     return graded[:MAX_TITLE_OPTIONS]
+
+
+def _joined_title_end(text: str, spans: List[Tuple[int, int]], end: int) -> int:
+    """Where a title ending at ``end`` stops once the comma parts after it join it.
+
+    Parts join up to `` at ``, another separator or the end of the text; a
+    part with a business term, a digit or only credentials ends the title.
+    """
+    current = next((k for k, (_, part_end) in enumerate(spans) if part_end == end), None)
+    if current is None:
+        return end
+    joined_end = end
+    for k in range(current + 1, len(spans)):
+        part = text[spans[k][0]:spans[k][1]]
+        if _separator_after(text, spans[k - 1][1]) != "comma":
+            break
+        if _looks_like_company(part) or is_credentials(part) or any(char.isdigit() for char in part):
+            break
+        joined_end = spans[k][1]
+    if len(text[:joined_end].split()) > MAX_TITLE_WORDS:
+        return end
+    return joined_end
 
 
 def _title_after_name(part: str) -> Optional[Tuple[int, int]]:
@@ -635,6 +708,8 @@ def _name_shape(text: str) -> Optional[_Shape]:
     words = text.split()
     if not words or _is_label(text) or _is_signoff(text):
         return None
+    if len(words) >= 3 and {_normalize_word(word) for word in words} & INSTITUTION_TERMS:
+        return None   # "University of California, Riverside"
     if _is_particle(words[0]):
         if len(words) < 2 or not _plausible_name(text, "", text):
             return None
@@ -726,25 +801,29 @@ def _first_word(text: str) -> str:
     return words[0] if words else ""
 
 
-def _handle_is(handle: str, word: str) -> bool:
-    """True when the handle, as one unbroken word, equals ``word``."""
-    if not handle or not word:
-        return False
-    letters, separators = ev.normalize_handle(handle)
-    return not separators and bool(letters) and any(
-        a.kind == "word" for a in ev.align_handle(handle, [word])
-    )
+def _handle_is(handles: List[str], word: str) -> bool:
+    """True when one of the handles, as one unbroken word, equals ``word``."""
+    for handle in handles:
+        letters, separators = ev.normalize_handle(handle)
+        if word and letters and not separators and any(
+            a.kind == "word" for a in ev.align_handle(handle, [word])
+        ):
+            return True
+    return False
 
 
-def _aligned(name: _Name, handle: str) -> _Name:
-    if handle and name.words:
+def _aligned(name: _Name, handles: List[str]) -> _Name:
+    """Record how the email handles explain the name; every address is tried."""
+    for handle in handles:
+        if not name.words:
+            break
         fits = ev.align_handle(handle, list(name.words))
-        name.full = next((a for a in fits if a.kind == "full"), None)
-        name.word = next((a for a in fits if a.kind == "word"), None)
+        name.full = name.full or next((a for a in fits if a.kind == "full"), None)
+        name.word = name.word or next((a for a in fits if a.kind == "word"), None)
     return name
 
 
-def _single_name(index: int, frag: _Frag, handle: str) -> _Name:
+def _single_name(index: int, frag: _Frag, handles: List[str]) -> _Name:
     shape = frag.shape
     assert shape is not None
     given, family = shape.given, shape.family
@@ -752,14 +831,16 @@ def _single_name(index: int, frag: _Frag, handle: str) -> _Name:
     complete = len(words) == 2 and not shape.particle_led
     by_default = complete
     reasons: Tuple[Evidence, ...] = ()
-    if handle and len(words) >= 2 and not shape.particle_led:
-        fit = ev.handle_split(handle, list(words), keep_order=True)
-        if fit is not None and fit.split is not None:
-            (g0, g1), (f0, f1) = fit.split
-            given, family = " ".join(words[g0:g1]), " ".join(words[f0:f1])
-            complete, by_default = True, False
-            reasons = (Evidence("last_name", "handle_full", fit.detail),)
-    return _aligned(_Name((index,), given, family, words, complete, by_default, reasons=reasons), handle)
+    if len(words) >= 2 and not shape.particle_led:
+        for handle in handles:
+            fit = ev.handle_split(handle, list(words), keep_order=True)
+            if fit is not None and fit.split is not None:
+                (g0, g1), (f0, f1) = fit.split
+                given, family = " ".join(words[g0:g1]), " ".join(words[f0:f1])
+                complete, by_default = True, False
+                reasons = (Evidence("last_name", "handle_full", fit.detail),)
+                break
+    return _aligned(_Name((index,), given, family, words, complete, by_default, reasons=reasons), handles)
 
 
 def _pair_ok(given: _Frag, family: _Frag) -> bool:
@@ -774,7 +855,7 @@ def _pair_ok(given: _Frag, family: _Frag) -> bool:
 
 
 def _pair_name(
-    given_index: int, family_index: int, frags: List[_Frag], handle: str,
+    given_index: int, family_index: int, frags: List[_Frag], handles: List[str],
     grouping: int = 0, reasons: Tuple[Evidence, ...] = (),
     between: Optional[Tuple[int, ...]] = None,
 ) -> _Name:
@@ -784,17 +865,40 @@ def _pair_name(
         tuple(sorted((given_index, family_index))), given, family, words,
         complete=True, by_default=False, grouping=grouping, reasons=reasons, between=between,
     )
-    return _aligned(name, handle)
+    return _aligned(name, handles)
+
+
+def _grouped_name_before(frags: List[_Frag], index: int) -> bool:
+    """True when a two-word name argument was typed before fragment ``index``.
+
+    ``"Jane Doe" Acme Berlin``: the caller grouped a complete name, so the two
+    one-word arguments after it are not the name. Like tier 4, this says
+    nothing when the given-names list points the other way (the one-word
+    argument is a listed given name and the grouped fragment's first word is
+    not).
+    """
+    word = frags[index].text
+    for frag in frags[:index]:
+        shape = frag.shape
+        if not frag.fragment.whole or shape is None or shape.particle_led:
+            continue
+        if len([w for w in shape.words if len(w.strip(".")) > 1]) != 2 or not (shape.given and shape.family):
+            continue
+        if ev.is_given_name(word) and not ev.is_given_name(shape.given):
+            continue
+        return True
+    return False
 
 
 def _name_candidates(
-    frags: List[_Frag], handle: str, closed_first: bool, closed_last: bool,
+    frags: List[_Frag], handles: List[str], closed_first: bool, closed_last: bool,
     ungrouped: bool,
 ) -> List[_Name]:
     """Every way the fragments can name the person.
 
     * one fragment;
-    * two adjacent one-word arguments, given then family as typed;
+    * two adjacent one-word arguments, given then family as typed (tier 4
+      counts against it when a two-word name argument was typed before them);
     * a one-word argument next to a multi-word one: given then family when
       the one-word argument comes first (tier 4), unless the email handle
       equals the first word of the other fragment, which then holds the given
@@ -820,19 +924,19 @@ def _name_candidates(
             continue
         if both_closed and len(frag.shape.words) < 2:
             continue
-        names.append(_single_name(index, frag, handle))
+        names.append(_single_name(index, frag, handles))
 
     paired = set()
 
     def usable(frag: _Frag) -> bool:
         return frag.shape is not None and frag.fragment.whole
 
-    # Pairs the handle explains, anywhere in the input.
-    if handle:
+    # Pairs a handle explains, anywhere in the input.
+    for handle in handles:
         for i in range(len(frags)):
             for j in range(i + 1, len(frags)):
                 a, b = frags[i], frags[j]
-                if not (usable(a) and usable(b)):
+                if (i, j) in paired or not (usable(a) and usable(b)):
                     continue
                 if any_closed and not (a.single and b.single):
                     continue
@@ -855,15 +959,16 @@ def _name_candidates(
                     )
                 if not _pair_ok(frags[order[0]], frags[order[1]]):
                     continue
-                names.append(_pair_name(order[0], order[1], frags, handle, reasons=(reason,)))
+                names.append(_pair_name(order[0], order[1], frags, handles, reasons=(reason,)))
                 paired.add((i, j))
 
-    # Three or four adjacent one-word arguments the handle explains as a whole.
-    if handle and not any_closed:
+    # Three or four adjacent one-word arguments a handle explains as a whole.
+    runs = set()
+    for handle in handles if not any_closed else ():
         for size in (4, 3):
             for i in range(len(frags) - size + 1):
                 run = frags[i:i + size]
-                if not all(usable(frag) and frag.single for frag in run):
+                if (i, size) in runs or not all(usable(frag) and frag.single for frag in run):
                     continue
                 if any(run[k + 1].slot - run[k].slot != 1 for k in range(size - 1)):
                     continue
@@ -876,7 +981,8 @@ def _name_candidates(
                 names.append(_aligned(_Name(
                     tuple(range(i, i + size)), " ".join(words[:cut]), " ".join(words[cut:]),
                     tuple(words), complete=True,
-                ), handle))
+                ), handles))
+                runs.add((i, size))
 
     # Adjacent fragments.
     for i in range(len(frags) - 1):
@@ -886,18 +992,20 @@ def _name_candidates(
             continue
         if a.single and b.single:
             if _pair_ok(a, b):
-                names.append(_pair_name(i, j, frags, handle))
+                names.append(_pair_name(
+                    i, j, frags, handles, grouping=-1 if _grouped_name_before(frags, i) else 0,
+                ))
             continue
         if any_closed or not (a.single or b.single):
             continue
-        if _handle_is(handle, _first_word(b.text)) and not _handle_is(handle, _first_word(a.text)):
+        if _handle_is(handles, _first_word(b.text)) and not _handle_is(handles, _first_word(a.text)):
             # The handle says the second fragment holds the given name.
             if _pair_ok(b, a):
                 reason = Evidence(
                     "first_name", "handle_word",
-                    f"{handle.split('@', 1)[0]} = {_first_word(b.text)}",
+                    f"the email handle is {_first_word(b.text)}",
                 )
-                names.append(_pair_name(j, i, frags, handle, reasons=(reason,)))
+                names.append(_pair_name(j, i, frags, handles, reasons=(reason,)))
         elif _pair_ok(a, b):
             # The grouping says nothing when the given-names list contradicts
             # it: the name fragment starts with a listed given name and the
@@ -912,7 +1020,7 @@ def _name_candidates(
                 "one-word argument, then a name argument: given, then family",
             )
             names.append(_pair_name(
-                i, j, frags, handle, grouping=1 if follows else 0,
+                i, j, frags, handles, grouping=1 if follows else 0,
                 reasons=(reason,) if follows else (),
             ))
 
@@ -926,7 +1034,7 @@ def _name_candidates(
             if len(between) > 1 and not ungrouped:
                 continue
             if _pair_ok(a, b):
-                names.append(_pair_name(i, j, frags, handle, between=between))
+                names.append(_pair_name(i, j, frags, handles, between=between))
 
     return names
 
@@ -997,7 +1105,8 @@ class _Context:
     email: Optional[str]
     phone: Optional[str]
     websites: List[str]
-    handle: str
+    handle: str            # of the contact's address; "" for a shared mailbox
+    handles: List[str]     # of every address in the input, the contact's first
     domains: List[str]
     first_flag: Optional[str]
     last_flag: Optional[str]
@@ -1089,7 +1198,7 @@ def _build_layout(
             slot += 1
             continue
         text = item.text
-        if _is_noise(text):
+        if _is_noise(text) or (item.separator == "comma" and is_credentials(text)):
             if not _is_label(text) and not _is_signoff(text):
                 extra.append(text)
             continue
@@ -1116,6 +1225,14 @@ def _domain_match(text: str, domains: List[str], name_words: Tuple[str, ...]) ->
     return None
 
 
+def _company_shaped(text: str) -> bool:
+    """Tier 5, company part: the text holds a business term or names an institution."""
+    if _looks_like_company(text):
+        return True
+    words = {_normalize_word(word) for word in text.split()}
+    return bool(words & INSTITUTION_TERMS) and not _find_title_match(text)
+
+
 def _name_grade(name: Optional[_Name]) -> int:
     """Tier 5, name part: 3 a complete ordinary two-word name, 2 given and
     family, 1 one of them, 0 no name in the text."""
@@ -1123,7 +1240,8 @@ def _name_grade(name: Optional[_Name]) -> int:
         return 0
     if not (name.given and name.family):
         return 1
-    if len(name.words) == 2 and not _is_particle(name.words[0]):
+    words = [word for word in name.words if len(word.strip(".")) > 1]   # initials aside
+    if len(words) == 2 and not _is_particle(words[0]):
         return 3
     return 2
 
@@ -1136,7 +1254,7 @@ def _candidates(layouts: List[_Layout], context: _Context) -> List[_Candidate]:
     for layout_index, layout in enumerate(layouts):
         frags = layout.frags
         names: List[Optional[_Name]] = [None]
-        names.extend(_name_candidates(frags, context.handle, closed_first, closed_last, context.ungrouped))
+        names.extend(_name_candidates(frags, context.handles, closed_first, closed_last, context.ungrouped))
         title_grade = layout.option.grade if layout.option else 0
 
         for name in names:
@@ -1167,10 +1285,10 @@ def _candidates(layouts: List[_Layout], context: _Context) -> List[_Candidate]:
                     domain=int(bool(matched)),
                     title_phrase=title_grade,
                     grouping=name.grouping if name else 0,
-                    shape=grade * 2 + int(bool(company_text and _looks_like_company(company_text))),
+                    shape=grade * 2 + int(bool(company_text and _company_shaped(company_text))),
                     names_list=listed,
                     kept=used - len(frags),
-                    stated=0 if (company_text is None and inferred) else 1,
+                    stated=1,
                 )
                 first_company = frags[company[0]] if company else None
                 prefer = (
@@ -1187,6 +1305,18 @@ def _candidates(layouts: List[_Layout], context: _Context) -> List[_Candidate]:
                     tiers, prefer, layout_index, name, company, company_text,
                     None if company_text else inferred, first, last, name_reasons,
                 ))
+
+    # Tier 8 compares readings that have the same name: an inferred company
+    # loses to a stated one only there. Readings that differ in the name stay
+    # level (``"Maria del Carmen" Ruiz`` with a work address is ambiguous).
+    stated = {
+        (candidate.tiers[:-1], candidate.first, candidate.last)
+        for candidate in result if candidate.company_text
+    }
+    for candidate in result:
+        key = (candidate.tiers[:-1], candidate.first, candidate.last)
+        if candidate.inferred and key in stated:
+            candidate.tiers = candidate.tiers._replace(stated=0)
     return result
 
 
@@ -1206,6 +1336,12 @@ def _is_alternative(best: _Candidate, other: _Candidate) -> bool:
     return mine < theirs or theirs < mine
 
 
+def _unquoted(value: Optional[str]) -> Optional[str]:
+    if not value or not set(value) & _QUOTE_CHARS:
+        return value
+    return " ".join(_drop_stray_quotes(value).split()) or None
+
+
 def _reading(candidate: _Candidate, layout: _Layout, context: _Context) -> Reading:
     constraints = context.constraints
     frags = layout.frags
@@ -1219,9 +1355,18 @@ def _reading(candidate: _Candidate, layout: _Layout, context: _Context) -> Readi
         if url and url not in websites:
             websites.append(url)
 
+    # A nickname keeps its quotes while the name is read; none reach a field
+    # unless a flag put them there.
+    first = candidate.first if context.first_flag else _unquoted(candidate.first)
+    last = candidate.last if context.last_flag else _unquoted(candidate.last)
+    if not constraints.job_title:
+        title = _unquoted(title)
+    if not constraints.company:
+        company = _unquoted(company)
+
     fields: Dict[str, Any] = {
-        "first_name": candidate.first,
-        "last_name": candidate.last,
+        "first_name": first,
+        "last_name": last,
         "email": context.email,
         "phone": context.phone,
         "job_title": title,
@@ -1263,7 +1408,7 @@ def _reading(candidate: _Candidate, layout: _Layout, context: _Context) -> Readi
         matched = _domain_match(candidate.company_text, context.domains, final_words)
         if matched:
             evidence.append(Evidence("company", "domain", f"{candidate.company_text} matches {matched}"))
-        if _looks_like_company(candidate.company_text):
+        if _company_shaped(candidate.company_text):
             evidence.append(Evidence("company", "shape", "business term"))
         lead = frags[candidate.company[0]].fragment if candidate.company else None
         if lead is not None and lead.separator == "at":
@@ -1286,13 +1431,49 @@ def _reading(candidate: _Candidate, layout: _Layout, context: _Context) -> Readi
     return Reading(fields, evidence, ignored)
 
 
+def _without_address(
+    segments: List[Tuple[str, str, bool]]
+) -> Tuple[List[Tuple[str, str, bool]], List[str]]:
+    """Take postal address lines out of the segments: ``(segments kept, address text)``.
+
+    A line that ends in a state and ZIP code, a street line, and a building
+    line directly above either (``Watkins Hall``) are never a name or a
+    company. A line that holds an email address or a URL is left alone, and
+    so is the first line.
+    """
+    kept: List[Optional[Tuple[str, str, bool]]] = []
+    removed: Dict[int, str] = {}
+    for index, (text, boundary, partial) in enumerate(segments):
+        if EMAIL_PATTERN.search(text) or WEBSITE_PATTERN.search(text):
+            kept.append((text, boundary, partial))
+            continue
+        rest = strip_address(text)
+        if rest == text:
+            kept.append((text, boundary, partial))
+            continue
+        removed[index] = text if not rest else text[len(rest):].strip(" ,")
+        kept.append((rest, boundary, partial) if rest else None)
+    for index in sorted(removed, reverse=True):
+        above = index - 1
+        while (
+            above > 0 and kept[above] is not None and segments[above + 1][1] == "line"
+            and kept[above + 1] is None and is_building_line(kept[above][0])
+        ):
+            removed[above] = kept[above][0]
+            kept[above] = None
+            above -= 1
+    address = [removed[index] for index in sorted(removed)]
+    return [segment for segment in kept if segment is not None], address
+
+
 def _interpret(
     arguments: Any, constraints: Constraints
 ) -> Tuple[List[_Candidate], List[_Layout], _Context]:
     segments = _normalize_arguments(arguments)
-    ungrouped = len(segments) > 1 and all(len(text.split()) == 1 for text, _ in segments)
+    ungrouped = len(segments) > 1 and all(len(segment[0].split()) == 1 for segment in segments)
     if len(segments) > 1:
         segments = [segment for segment in segments if not _is_signoff(segment[0])]
+    segments, address = _without_address(segments)
 
     emails, websites, phone, pieces = _extract_atoms(segments)
     email = constraints.email or (emails[0] if emails else None)
@@ -1307,17 +1488,25 @@ def _interpret(
     handle = email.split("@", 1)[0] if email and "@" in email else ""
     if handle and ev.is_shared_handle(handle):
         handle = ""
+    # Every address in the text is evidence about the name and the company.
+    handles: List[str] = [handle] if handle else []
     domains: List[str] = []
-    if email and "@" in email:
-        domains.append(email.split("@", 1)[1])
+    for address_ in ([email] if email else []) + dropped:
+        if "@" not in address_:
+            continue
+        local, domain = address_.split("@", 1)
+        if local not in handles and not ev.is_shared_handle(local):
+            handles.append(local)
+        if domain.lower() not in domains:
+            domains.append(domain.lower())
     for url in websites:
         host = url.split("//")[-1].split("/")[0].lower()
         if host and host not in domains:
             domains.append(host)
 
     context = _Context(
-        constraints, email, constraints.phone or phone, websites, handle, domains,
-        first_flag, last_flag, ungrouped, dropped,
+        constraints, email, constraints.phone or phone, websites, handle, handles, domains,
+        first_flag, last_flag, ungrouped, address + dropped,
     )
 
     options: List[Optional[_TitleOption]] = [None]
@@ -1375,6 +1564,42 @@ def parse_contact(
         alternatives.append(_reading(other, layouts[other.layout_index], context))
 
     return ParseOutcome(best, alternatives, _email_only_candidates(best, context))
+
+
+def deciding_tier(
+    arguments: Any, constraints: Union[None, Constraints, Mapping[str, Any]] = None
+) -> Optional[str]:
+    """The tier at which the best reading first beats the runner-up.
+
+    The runner-up is the best reading that contradicts the best one: it
+    gives the name, the title or the company a different value. A reading
+    that is the best one with a field left empty is the runner-up only when
+    nothing contradicts. Returns a name from ``TIER_NAMES``; ``"ambiguous"``
+    when the two are level and returned as alternatives; ``"order"`` when
+    they are level and the typed order settled it; None when the input has
+    only one reading.
+    """
+    constraints = Constraints.coerce(constraints)
+    candidates, layouts, context = _interpret(arguments, constraints)
+
+    def contact(candidate: _Candidate) -> Tuple:
+        option = layouts[candidate.layout_index].option
+        return candidate.identity + (option.title if option else None,)
+
+    top = candidates[0]
+    best = contact(top)
+    others = [other for other in candidates[1:] if contact(other) != best]
+    runner_up = next(
+        (other for other in others
+         if any(value not in (None, kept) for value, kept in zip(contact(other), best))),
+        others[0] if others else None,
+    )
+    if runner_up is None:
+        return None
+    for name, mine, theirs in zip(TIER_NAMES, top.tiers, runner_up.tiers):
+        if mine != theirs:
+            return name
+    return "ambiguous" if _is_alternative(top, runner_up) else "order"
 
 
 def rank_readings(

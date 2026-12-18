@@ -9,6 +9,7 @@ from tests.evaluation import (
     parse_current,
     select_orders,
 )
+from tests.evaluation.runner import DECIDED_ROWS
 
 
 def stub_parser(args, flags):
@@ -90,7 +91,7 @@ def test_adapt_accepts_both_result_shapes():
 
 
 def test_evaluation_set_is_well_formed():
-    assert 30 <= len(CONTACTS) <= 40
+    assert 30 <= len(CONTACTS) <= 60
     assert len({c.id for c in CONTACTS}) == len(CONTACTS)
     failures_rows = [c for c in CONTACTS if c.spec.startswith("failures:")]
     assert len(failures_rows) == 9
@@ -98,6 +99,23 @@ def test_evaluation_set_is_well_formed():
         assert contact.args
         if contact.email:
             assert any(contact.email in arg for arg in contact.args)
+
+
+def test_report_counts_the_deciding_tier():
+    report = evaluate(parse_current, max_orders=2)
+    assert sum(report.tier_decided.values()) == report.orders
+    assert set(report.tier_decided) <= set(DECIDED_ROWS)
+    assert report.tier_decided.get("ambiguous", 0) == report.ambiguities
+    text = format_report(report)
+    assert "decided by (first tier where the best reading beats the runner-up):" in text
+    for row in DECIDED_ROWS:
+        assert any(line.split()[:1] == [row.split()[0]] for line in text.splitlines())
+
+    # A parser that reports no tiers gets no table; a tier function can be supplied.
+    plain = evaluate(lambda args, flags: {}, max_orders=1)
+    assert plain.tier_decided == {} and "decided by" not in format_report(plain)
+    fixed = evaluate(lambda args, flags: {}, max_orders=1, tier_fn=lambda args, flags: "5")
+    assert fixed.tier_decided == {"5": fixed.orders}
 
 
 def test_report_for_current_parser():

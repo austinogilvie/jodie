@@ -741,7 +741,7 @@ def test_tier_5_outranks_6():
 
 
 def test_tier_6_outranks_7():
-    arguments = ["Jane Doe", "Acme", "Berlin"]
+    arguments = ["Acme", "Berlin", "Jane Doe"]
     ranked = rank_readings(arguments)
     winner = find(ranked, "Jane", "Doe", "Acme")
     loser = find(ranked, "Acme", "Berlin", "Jane Doe")
@@ -768,16 +768,41 @@ def test_tier_7_outranks_8():
     assert (keeps.tiers.kept, drops.tiers.kept) == (0, -1)
 
 
-def test_tier_8_stated_company_beats_inferred():
+def test_tier_8_compares_only_readings_with_the_same_name():
+    # A stated company beats an inferred one on the tuple ...
+    assert Tiers(0, 0, 0, 0, 0, 4, 1, 0, 1) > Tiers(0, 0, 0, 0, 0, 4, 1, 0, 0)
+
+    # ... but not across two readings of the name: family name or company
+    # stays ambiguous although one reading only infers its company.
     arguments = ["Maria del Carmen", "Ruiz", "maria@acme.example.com"]
     ranked = rank_readings(arguments)
     stated = find(ranked, "Maria", "del Carmen", "Ruiz")
     inferred = find(ranked, "Maria del Carmen", "Ruiz", "Acme")
+    assert stated == inferred == ranked[0].tiers
+    assert (stated.stated, inferred.stated) == (1, 1)
 
-    assert ranked[0].tiers == stated
-    assert stated[:8] == inferred[:8]
-    assert (stated.stated, inferred.stated) == (1, 0)
-    assert parse_contact(arguments).alternatives == []
+    outcome = parse_contact(arguments)
+    assert outcome.is_ambiguous
+    assert {contact(reading) for reading in outcome.choices} == {
+        ("Maria del Carmen", "Ruiz", "Acme"),
+        ("Maria", "del Carmen", "Ruiz"),
+    }
+    assert contact(outcome.best) == ("Maria del Carmen", "Ruiz", "Acme")
+    assert "domain_inferred" in kinds(outcome, "company")
+
+
+def test_tier_8_same_name_stated_company_wins():
+    # Same name in both readings: the leftover argument is the company and
+    # the work domain is not consulted.
+    outcome = parse_contact(["Jane Doe", "Acme", "jane@other.example"])
+    assert contact(outcome.best) == ("Jane", "Doe", "Acme")
+    assert not outcome.is_ambiguous
+
+
+def test_domain_match_decides_family_name_or_company():
+    outcome = parse_contact(["Maria del Carmen", "Ruiz", "maria@ruiz.example"])
+    assert contact(outcome.best) == ("Maria", "del Carmen", "Ruiz")
+    assert not outcome.is_ambiguous
 
 
 # --- the given-names list (tier 6) --------------------------------------------------
