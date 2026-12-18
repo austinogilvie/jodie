@@ -88,7 +88,7 @@ General:
 
 """
 
-__version__     = '0.2.0'
+__version__     = '0.3.0'
 __title__       = "jodie"
 __license__     = "MIT"
 __description__ = "Jodie lets you add contacts to Contacts.app on macOS from command line"
