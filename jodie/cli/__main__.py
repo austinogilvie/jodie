@@ -6,21 +6,23 @@ Every input mode resolves contact fields through one path:
 
 1. Read the text, if any: positional TEXT, the clipboard (``--paste``) or
    stdin (``--stdin``).
-2. Parse that text with ``parse_contact_fields`` to get the base fields.
-3. Overlay each field flag that is set, replacing the parsed value.
-4. Preview (``--dry-run``), or validate and save.
+2. Interpret that text with ``parse_contact``; the field flags that are set
+   are passed to it as constraints, so each one sets its own field and the
+   text is read around it.
+3. Preview (``--dry-run``), or validate and save.
 
-``--explicit`` keeps its strict positional behaviour and skips steps 1 to 3.
+``--explicit`` keeps its strict positional behaviour and skips steps 1 and 2.
 
 Before any of this, command-line tokens that are options in the wrong place
 (``--`` or ``--dry-run`` in the text, ``--last --dry-run``) are rejected.
 """
 import sys
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from docopt import docopt
 
 import jodie
+from jodie.parsers.interpreter import Constraints, ParseOutcome
 from jodie.cli.__doc__ import __version__, __description__, __url__, __doc__
 
 COMMANDS = ('new',)
@@ -156,34 +158,26 @@ def _resolve_explicit(args: Dict[str, Any]) -> Dict[str, Any]:
     return fields
 
 
-def _overlay_flags(fields: Dict[str, Any], args: Dict[str, Any]) -> None:
-    """Replace parsed values with the value of each field flag that is set."""
-    full_name = _flag(args, *FULL_NAME_FLAGS)
-    if full_name:
-        fields['first_name'], fields['last_name'] = jodie.parsers.NameParser.parse(full_name)
+def flag_constraints(args: Dict[str, Any]) -> Constraints:
+    """Collect the field flags that are set as parser constraints.
 
-    # Explicit first/last flags win over --full-name.
-    first = _flag(args, *FIRST_NAME_FLAGS)
-    if first:
-        fields['first_name'] = first
-    last = _flag(args, *LAST_NAME_FLAGS)
-    if last:
-        fields['last_name'] = last
-
-    for key, names in SCALAR_FLAGS.items():
-        value = _flag(args, *names)
-        if value:
-            fields[key] = value
-
-    # Websites accumulate: parsed text, then --websites/--website, then --linkedin.
-    websites = list(fields.get('websites') or [])
+    Websites keep their order: ``--websites``/``--website``, then
+    ``--linkedin`` (``get_label_for_website`` labels any linkedin.com URL).
+    """
+    websites: List[str] = []
     for name in WEBSITE_FLAGS:
         websites.extend(_split_websites(_flag(args, name)))
     linkedin = _flag(args, '--linkedin')
     if linkedin:
-        # get_label_for_website labels any linkedin.com URL as "LinkedIn".
         websites.append(linkedin)
-    fields['websites'] = _dedupe(websites)
+
+    return Constraints(
+        first_name=_flag(args, *FIRST_NAME_FLAGS),
+        last_name=_flag(args, *LAST_NAME_FLAGS),
+        full_name=_flag(args, *FULL_NAME_FLAGS),
+        websites=tuple(_dedupe(websites)),
+        **{key: _flag(args, *names) for key, names in SCALAR_FLAGS.items()},
+    )
 
 
 def _normalize(fields: Dict[str, Any]) -> Dict[str, Any]:
@@ -199,28 +193,32 @@ def _normalize(fields: Dict[str, Any]) -> Dict[str, Any]:
     return normalized
 
 
-def resolve_fields(args: Dict[str, Any], text: Optional[Iterable[str]] = None) -> Dict[str, Any]:
-    """Resolve the contact fields for one invocation of ``jodie new``.
+def resolve_outcome(
+    args: Dict[str, Any], text: Optional[Iterable[str]] = None
+) -> Tuple[Dict[str, Any], Optional[ParseOutcome]]:
+    """Resolve one invocation of ``jodie new`` to its fields and parse outcome.
 
     Args:
         args: The docopt argument dict.
         text: Contact text segments (from TEXT, the clipboard or stdin), or None.
 
     Returns:
-        A dict keyed by FIELD_KEYS, used both for the dry-run preview and for
-        building the Contact.
+        ``(fields, outcome)``. ``fields`` is a dict keyed by FIELD_KEYS, used
+        both for the dry-run preview and for building the Contact: the best
+        reading, normalized. ``outcome`` is the ``ParseOutcome`` behind it
+        (evidence, ignored fragments, alternatives, candidates), or None in
+        ``--explicit`` mode, which does not use the parser.
     """
     if args.get('--explicit'):
-        return _normalize(_resolve_explicit(args))
+        return _normalize(_resolve_explicit(args)), None
 
-    fields: Dict[str, Any] = dict.fromkeys(FIELD_KEYS)
-    if text:
-        parsed = parse_auto(list(text))
-        # Name fields are used exactly as the parser returns them.
-        fields.update({key: parsed.get(key) for key in FIELD_KEYS})
+    outcome = jodie.parsers.parse_contact(list(text or []), flag_constraints(args))
+    return _normalize(outcome.best.fields), outcome
 
-    _overlay_flags(fields, args)
-    return _normalize(fields)
+
+def resolve_fields(args: Dict[str, Any], text: Optional[Iterable[str]] = None) -> Dict[str, Any]:
+    """Resolve the contact fields for one invocation: ``resolve_outcome(...)[0]``."""
+    return resolve_outcome(args, text)[0]
 
 
 def format_missing(missing: List[str]) -> str:
@@ -266,7 +264,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     try:
         check_option_tokens(args)
         text = None if args.get('--explicit') else read_text(args)
-        fields = resolve_fields(args, text)
+        fields, _outcome = resolve_outcome(args, text)
     except CliError as e:
         return _fail(str(e))
 

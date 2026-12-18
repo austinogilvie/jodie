@@ -16,7 +16,7 @@ import jodie.input
 from jodie.cli import __main__ as cli
 from jodie.cli.__doc__ import __doc__ as USAGE
 from jodie.contact import Contact
-from jodie.parsers import parse_contact_fields
+from jodie.parsers import ParseOutcome, parse_contact_fields
 
 
 @pytest.fixture(autouse=True)
@@ -279,3 +279,84 @@ def test_explicit_mode_reads_only_positional_fields():
         "websites": None,
         "note": None,
     }
+
+
+# --- flags are constraints on the interpreter (#18) ------------------------------
+
+def resolve_with_outcome(*argv):
+    args = args_for(*argv)
+    return cli.resolve_outcome(args, cli.read_text(args))
+
+
+def test_resolve_outcome_keeps_the_parse_outcome():
+    fields, outcome = resolve_with_outcome("Jane Doe", "jane@example.com", "Acme", "--title", "CEO")
+
+    assert isinstance(outcome, ParseOutcome)
+    assert fields == cli.resolve_fields(
+        args_for("Jane Doe", "jane@example.com", "Acme", "--title", "CEO"),
+        ["Jane Doe", "jane@example.com", "Acme"],
+    )
+    assert fields["job_title"] == outcome.best.fields["job_title"] == "CEO"
+    assert outcome.alternatives == []
+    assert any(e.field == "job_title" and e.kind == "flag" for e in outcome.best.evidence)
+
+
+def test_explicit_mode_has_no_parse_outcome():
+    fields, outcome = resolve_with_outcome("--explicit", "jane@example.com", "Jane Doe")
+    assert outcome is None
+    assert name_of(fields) == ("Jane", "Doe")
+
+
+def test_flag_constraints_collects_every_field_flag():
+    constraints = cli.flag_constraints(args_for(
+        "--first", "Jane", "--last", "Doe", "--full-name", "Jane Q Doe",
+        "--email", "jane@example.com", "--phone", "4155550100", "--title", "CEO",
+        "--company", "Acme", "--websites", "https://example.com",
+        "--linkedin", "https://www.linkedin.com/in/janedoe",
+    ))
+    assert constraints.first_name == "Jane"
+    assert constraints.last_name == "Doe"
+    assert constraints.full_name == "Jane Q Doe"
+    assert constraints.email == "jane@example.com"
+    assert constraints.phone == "4155550100"
+    assert constraints.job_title == "CEO"
+    assert constraints.company == "Acme"
+    assert constraints.websites == ("https://example.com", "https://www.linkedin.com/in/janedoe")
+
+
+@pytest.mark.parametrize("argv, expected", [
+    (("Maria del Carmen", "--last", "Ruiz"), ("Maria del Carmen", "Ruiz")),
+    (("de la Cruz Silva", "--first", "Jan"), ("Jan", "de la Cruz Silva")),
+    (("Ana Garcia Lopez", "--last", "Lopez"), ("Ana Garcia", "Lopez")),
+    (("Mary Jane", "--last", "Watson"), ("Mary", "Watson")),
+    (("Mary Jane", "--first", "Mary Jane", "--last", "Watson"), ("Mary Jane", "Watson")),
+])
+def test_name_flag_is_read_with_the_text_name(argv, expected):
+    assert name_of(resolve(*argv)) == expected
+
+
+def test_company_flag_consumes_the_restated_fragment():
+    fields, outcome = resolve_with_outcome("Jane Doe", "Acme", "--company", "Acme Corp")
+    assert name_of(fields) == ("Jane", "Doe")
+    assert fields["company"] == "Acme Corp"
+    assert outcome.best.ignored == []
+
+
+def test_company_flag_decides_what_a_leftover_word_is():
+    fields = resolve("Maria del Carmen", "Ruiz", "maria@gmail.com", "--company", "Acme")
+    assert name_of(fields) == ("Maria del Carmen", "Ruiz")
+    assert fields["company"] == "Acme"
+
+    fields = resolve("Maria del Carmen", "Ruiz", "maria@gmail.com", "--company", "Ruiz")
+    assert name_of(fields) == ("Maria", "del Carmen")
+    assert fields["company"] == "Ruiz"
+
+
+def test_ambiguous_input_still_uses_the_best_reading(capsys):
+    # Exit code 2, the prompt and the preview of alternatives are task #19.
+    fields, outcome = resolve_with_outcome("Maria del Carmen", "Ruiz", "maria@gmail.com")
+    assert outcome.is_ambiguous
+    assert fields["first_name"] == outcome.best.fields["first_name"]
+
+    out = dry_run(capsys, "Maria del Carmen", "Ruiz", "maria@gmail.com", "--dry-run")
+    assert "maria@gmail.com" in out
