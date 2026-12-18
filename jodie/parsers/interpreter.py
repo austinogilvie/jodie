@@ -327,14 +327,15 @@ def _is_campus(institution: str, part: str) -> bool:
     )
 
 
-def _split_parts(text: str) -> List[Tuple[str, str]]:
+def _split_parts(text: str, pair: bool = True) -> List[Tuple[str, str]]:
     """Split one piece into ``(part, separator before it)`` at soft separators.
 
     Three exceptions keep text together: a legal form after a comma stays
     with the company in front of it (``Rivers Services, LLC``), a campus stays
     with its institution (``University of California, Riverside``), and an
     argument that is exactly two plain words around a comma stays whole
-    (``Doe, Jane``).
+    (``Doe, Jane``). The last one is off with ``pair=False``: what follows a
+    title in its argument is a list (``CEO, Acme, Berlin``), not a name.
     """
     spans: List[Tuple[int, int, str]] = []
     position, kind = 0, ""
@@ -357,7 +358,8 @@ def _split_parts(text: str) -> List[Tuple[str, str]]:
             merged.append((start, end, kind))
 
     if (
-        len(merged) == 2
+        pair
+        and len(merged) == 2
         and merged[1][2] == "comma"
         and "," in text[merged[0][1]:merged[1][0]]
         and all(_bare_word(text[start:end]) for start, end, _ in merged)
@@ -441,7 +443,8 @@ class _TitleOption:
     title: str
     cover: Tuple[Tuple[int, int, int], ...]   # (piece index, start, end)
     grade: int = 2                            # 2 whole phrase, 1 inside a longer one or a weak role word
-    joined: bool = False                      # a title with the comma parts after it
+    joined: str = ""                          # a title with the comma parts after it: "at" when
+                                              # `` at `` ends it, "open" when nothing does
 
     def covers(self, other: "_TitleOption") -> bool:
         """True when ``other`` lies inside this option and is shorter."""
@@ -480,13 +483,14 @@ def _title_options(pieces: List[_Piece]) -> List[_TitleOption]:
       One Foot Productions``).
 
     An option that lies inside a longer one gets grade 1: taking it breaks a
-    recognised phrase. A joined option does not demote the title it extends;
+    recognised phrase. A title also takes the comma parts next to it that
+    are roles themselves (``Owner, President``). A joined option does not demote the title it extends;
     tier 7 prefers it when the parts would otherwise be left over.
     """
-    found: Dict[Tuple[Tuple[int, int, int], ...], Tuple[str, int, bool]] = {}
+    found: Dict[Tuple[Tuple[int, int, int], ...], Tuple[str, int, str]] = {}
 
     def add(cover: Tuple[Tuple[int, int, int], ...], raw: str, grade: int = 2,
-            joined: bool = False) -> None:
+            joined: str = "") -> None:
         raw = raw.strip()
         if raw and cover not in found:
             found[cover] = (TitleParser.parse(raw) or raw, grade, joined)
@@ -517,15 +521,18 @@ def _title_options(pieces: List[_Piece]) -> List[_TitleOption]:
                 role = 0 if company_like else role_word_grade(part)
                 if role:
                     add(((index, part_start, part_end),), part, grade=role)
+                    start, end = _absorb_role_parts(text, spans, part_index, part_start, part_end)
+                    if (start, end) != (part_start, part_end):
+                        add(((index, start, end),), text[start:end])
                 continue
             start, end = span[0] + part_start, span[1] + part_start
             if not company_like:
-                start, end = _absorb_title_parts(text, spans, part_index, start, end)
+                start, end = _absorb_role_parts(text, spans, part_index, start, end)
             add(((index, start, end),), text[start:end])
             if not company_like and start == 0:
-                joined_end = _joined_title_end(text, spans, end)
+                joined_end, closed = _joined_title_end(text, spans, end)
                 if joined_end > end:
-                    add(((index, 0, joined_end),), text[:joined_end], joined=True)
+                    add(((index, 0, joined_end),), text[:joined_end], joined="at" if closed else "open")
             if core and core != span:
                 add(((index, core[0] + part_start, core[1] + part_start),),
                     text[core[0] + part_start:core[1] + part_start])
@@ -570,15 +577,54 @@ def _title_options(pieces: List[_Piece]) -> List[_TitleOption]:
     return graded[:MAX_TITLE_OPTIONS]
 
 
-def _joined_title_end(text: str, spans: List[Tuple[int, int]], end: int) -> int:
+def _is_role_part(part: str) -> bool:
+    """A comma part that is title vocabulary or one role word (``President``, ``Owner``)."""
+    if _all_title_words(part) or role_word_grade(part) == 2:
+        return True
+    match = _find_title_match(part)
+    return match is not None and match[1].lower() == part.strip().lower()
+
+
+def _absorb_role_parts(
+    text: str, spans: List[Tuple[int, int]], part_index: int, start: int, end: int
+) -> Tuple[int, int]:
+    """Extend a title over neighbouring comma parts that are roles themselves.
+
+    ``Owner, President`` and ``Founder, CEO`` are one title, like
+    ``VP, Engineering``. Only parts joined by a comma are taken.
+    """
+    start, end = _absorb_title_parts(text, spans, part_index, start, end)
+    last = next((k for k, span in enumerate(spans) if span[1] == end), None)
+    while last is not None and last + 1 < len(spans):
+        part = text[spans[last + 1][0]:spans[last + 1][1]]
+        if _separator_after(text, spans[last][1]) != "comma" or not _is_role_part(part):
+            break
+        last += 1
+        end = spans[last][1]
+    first = next((k for k, span in enumerate(spans) if span[0] == start), None)
+    while first is not None and first > 0:
+        part = text[spans[first - 1][0]:spans[first - 1][1]]
+        if _separator_after(text, spans[first - 1][1]) != "comma" or not _is_role_part(part):
+            break
+        first -= 1
+        start = spans[first][0]
+    return start, end
+
+
+def _joined_title_end(text: str, spans: List[Tuple[int, int]], end: int) -> Tuple[int, bool]:
     """Where a title ending at ``end`` stops once the comma parts after it join it.
 
-    Parts join up to `` at ``, another separator or the end of the text; a
-    part with a business term, a digit or only credentials ends the title.
+    Returns ``(end, closed)``. Parts join up to `` at ``, another separator
+    or the end of the text; a part with a business term, a digit or only
+    credentials ends the title. ``closed`` is True when `` at `` follows:
+    the company is then named after it and everything in front is the
+    title. Otherwise one of the parts may be the company itself (``CEO,
+    Acme, Berlin``), and the joined title is used only by a reading that
+    finds its company somewhere else.
     """
     current = next((k for k, (_, part_end) in enumerate(spans) if part_end == end), None)
     if current is None:
-        return end
+        return end, False
     joined_end = end
     for k in range(current + 1, len(spans)):
         part = text[spans[k][0]:spans[k][1]]
@@ -588,8 +634,8 @@ def _joined_title_end(text: str, spans: List[Tuple[int, int]], end: int) -> int:
             break
         joined_end = spans[k][1]
     if len(text[:joined_end].split()) > MAX_TITLE_WORDS:
-        return end
-    return joined_end
+        return end, False
+    return joined_end, _separator_after(text, joined_end) == "at"
 
 
 def _title_after_name(part: str) -> Optional[Tuple[int, int]]:
@@ -620,8 +666,8 @@ def _layout(pieces: List[_Piece], option: Optional[_TitleOption]) -> List[Option
     items: List[Optional[Fragment]] = []
     marked = False
 
-    def add(text: str, source: int, boundary: str, whole: bool) -> None:
-        parts = _split_parts(text)
+    def add(text: str, source: int, boundary: str, whole: bool, pair: bool = True) -> None:
+        parts = _split_parts(text, pair)
         whole = whole and len(parts) == 1
         for part, kind in parts:
             items.append(Fragment(part, source, kind or boundary, whole))
@@ -639,7 +685,7 @@ def _layout(pieces: List[_Piece], option: Optional[_TitleOption]) -> List[Option
             items.append(None)
             marked = True
         if right:
-            add(right, piece.source, _separator_after(piece.text, end) or "title", False)
+            add(right, piece.source, _separator_after(piece.text, end) or "title", False, pair=False)
     return items
 
 
@@ -1256,6 +1302,7 @@ def _candidates(layouts: List[_Layout], context: _Context) -> List[_Candidate]:
         names: List[Optional[_Name]] = [None]
         names.extend(_name_candidates(frags, context.handles, closed_first, closed_last, context.ungrouped))
         title_grade = layout.option.grade if layout.option else 0
+        open_title = bool(layout.option and layout.option.joined == "open")
 
         for name in names:
             first, last, name_reasons = _apply_name_flags(name, context.first_flag, context.last_flag)
@@ -1267,6 +1314,8 @@ def _candidates(layouts: List[_Layout], context: _Context) -> List[_Candidate]:
                 inferred = ev.company_from_domain(email_domain, list(final_words))
 
             for company in _company_options(frags, name, context):
+                if open_title and company is None and not context.constraints.company:
+                    continue   # one of the joined parts may be the company
                 company_text = " ".join(frags[index].text for index in company) if company else None
                 matched = _domain_match(company_text, context.domains, final_words) if company_text else None
                 if matched and grade < 2 and len(company) == 1:

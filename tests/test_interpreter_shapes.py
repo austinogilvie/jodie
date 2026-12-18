@@ -370,8 +370,6 @@ def test_title_with_commas_before_at():
 @pytest.mark.parametrize("arguments, title, company", [
     (["Jane Doe", "Director, Theatre, Broadcast Entertainment", "Acme"],
      "Director, Theatre, Broadcast Entertainment", "Acme"),
-    (["Jane Doe", "Director, Theatre, Broadcast Entertainment", "jane@onefootprod.example"],
-     "Director, Theatre, Broadcast Entertainment", "Onefootprod"),
     (["Jane Doe", "CTO, Platform, Infra", "Acme"], "CTO, Platform, Infra", "Acme"),
     (["Jane Doe", "Director of Sales, EMEA", "Acme", "jane@gmail.com"], "Director of Sales, EMEA", "Acme"),
     (["Jane Doe", "VP, Engineering at Acme"], "VP, Engineering", "Acme"),
@@ -397,6 +395,45 @@ def test_comma_parts_after_a_title_join_it_rather_than_being_ignored(arguments, 
 ])
 def test_joining_does_not_take_the_company_or_the_name(arguments, expected):
     assert read(arguments) == expected
+
+
+# Two roles around a comma are one title.
+@pytest.mark.parametrize("title", [
+    "Owner, President", "Founder, CEO", "CEO, Co-founder", "Owner, President, CEO",
+    "President, Owner", "Partner, Investor",
+])
+def test_roles_separated_by_commas_are_one_title(title):
+    arguments = ["Jerry Cow", "jerry@shmaltzbrewing.example", title, "Shmaltz Brewing"]
+    for order in (arguments, arguments[::-1], [arguments[2], arguments[3], arguments[0], arguments[1]]):
+        outcome = parse_contact(order)
+        assert read(order) == ("Jerry", "Cow", title, "Shmaltz Brewing")
+        assert outcome.best.ignored == []
+    # Without a company argument, and inside a longer argument.
+    assert read(["Jerry Cow", "jerry@gmail.com", title]) == ("Jerry", "Cow", title, None)
+    assert read([f"Jerry Cow, {title}, Shmaltz Brewing"]) == ("Jerry", "Cow", title, "Shmaltz Brewing")
+    assert read(["Jerry Cow", f"{title}, Shmaltz"]) == ("Jerry", "Cow", title, "Shmaltz")
+
+
+# Without " at ", a part after the title may be the company itself: the joined
+# title needs a company from somewhere else.
+@pytest.mark.parametrize("arguments, expected, ignored", [
+    (["Jane Doe", "CEO, Acme, Berlin, Germany", "jane@gmail.com"],
+     ("Jane", "Doe", "CEO", "Acme"), ["Berlin", "Germany"]),
+    (["Jane Doe", "CEO, Acme, Berlin, Germany"], ("Jane", "Doe", "CEO", "Acme"), ["Berlin", "Germany"]),
+    (["Jane Doe", "CEO, Acme, Berlin, Germany", "jane@other.example"],
+     ("Jane", "Doe", "CEO", "Acme"), ["Berlin", "Germany"]),
+    (["Jane Doe", "CEO, Acme, Berlin", "jane@gmail.com"], ("Jane", "Doe", "CEO", "Acme"), ["Berlin"]),
+    (["Jane Doe", "Owner, President, Acme, Berlin"], ("Jane", "Doe", "Owner, President", "Acme"), ["Berlin"]),
+    (["Jane Doe", "Director, Theatre, Broadcast Entertainment", "jane@onefootprod.example"],
+     ("Jane", "Doe", "Director", "Theatre"), ["Broadcast Entertainment"]),
+    # With " at ", everything in front of it is the title.
+    (["Jane Doe", "CEO, Theatre, Broadcast at Acme", "jane@gmail.com"],
+     ("Jane", "Doe", "CEO, Theatre, Broadcast", "Acme"), []),
+])
+def test_comma_join_does_not_swallow_the_company(arguments, expected, ignored):
+    outcome = parse_contact(arguments)
+    assert read(arguments) == expected
+    assert outcome.best.ignored == ignored
 
 
 # --- 5. tier 8 (see also test_interpreter.py) ----------------------------------------------
