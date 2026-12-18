@@ -238,7 +238,15 @@ def test_single_string_head_of_unchanged():
     fields = parse_contact_fields("Jane Smith <jane@example.com> Head of Product")
 
     assert fields["job_title"] == "Head of Product"
-    assert fields["company"] == "Example"
+    # example.com has no registrable label (spec #15), so no company is inferred.
+    assert fields["company"] is None
+
+
+def test_single_string_head_of_with_work_domain():
+    fields = parse_contact_fields("Jane Smith <jane@acme.example.com> Head of Product")
+
+    assert fields["job_title"] == "Head of Product"
+    assert fields["company"] == "Acme"
 
 
 # --- Pasted signatures (one segment per line) --------------------------------

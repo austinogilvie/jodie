@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
 # jodie/parsers/extractor.py
-"""Contact field extraction shared by CLI auto mode and parser pipeline."""
+"""Vocabulary and patterns for reading contact text.
 
+The title and company vocabulary, the separators, and the pattern helpers that
+find a phone number or a title phrase live here. The interpreter that turns
+text into a contact is ``jodie.parsers.interpreter``; ``parse_contact_fields``
+is kept here as a thin wrapper around it.
+"""
+
+import functools
 import re
-from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from nameparser import HumanName
 
-from jodie.constants import WEBMAIL_DOMAINS
-from .parsers import EmailParser, NameParser, PhoneParser, TitleParser, WebsiteParser
+from .parsers import NameParser, PhoneParser, TitleParser
 
 
 EMAIL_PATTERN = re.compile(
@@ -105,6 +110,8 @@ NAME_PARTICLES = {
 }
 MAX_NAME_WORDS = 5
 MAX_NAME_TEXT_WORDS = 8
+# A seniority-led argument longer than this is not taken whole as a title.
+MAX_TITLE_WORDS = 10
 
 # One-word titles that are also common surnames or given names. At the end of
 # an otherwise plausible name ("Daniel Lead") they are read as part of the name.
@@ -125,259 +132,16 @@ AMBIGUOUS_IN_COMPANY = FUNCTION_WORDS | AMBIGUOUS_NAME_TITLES | {
 def parse_contact_fields(arguments: Any) -> Dict[str, Any]:
     """Extract contact fields from one or more text segments.
 
-    Each argument (and each line within an argument) is a segment. When the
-    input has several segments, a field is taken from inside a single segment
-    and the company comes from exactly one leftover segment. A single free-text
-    segment has no boundaries to respect and is parsed as one string.
+    A thin wrapper kept for callers that only want the fields: it returns
+    ``parse_contact(arguments).best.fields`` (see ``jodie.parsers.interpreter``).
     """
-    segments = _normalize_arguments(arguments)
-    fields: Dict[str, Any] = {
-        "first_name": None,
-        "last_name": None,
-        "email": None,
-        "phone": None,
-        "job_title": None,
-        "company": None,
-        "websites": [],
-        "note": None,
-    }
+    from .interpreter import parse_contact
 
-    pieces = _build_pieces(segments)
-    if len(pieces) > 1:
-        _parse_segmented(pieces, fields)
-    else:
-        _parse_free_text(segments, fields)
-
-    if not fields["company"] and fields["email"]:
-        fields["company"] = _company_from_email(fields["email"])
-
-    return fields
-
-
-def _parse_free_text(segments: List[str], fields: Dict[str, Any]) -> None:
-    """Parse input with no usable argument boundaries as one joined string."""
-    working = _join_segments(segments)
-    consumed_texts: List[str] = []
-
-    email_match = EMAIL_PATTERN.search(working)
-    if email_match:
-        email_text = next((part for part in email_match.groups() if part), email_match.group(0))
-        fields["email"] = EmailParser.parse(email_match.group(0)) or email_text
-
-        name_candidate = _name_before_email(working[:email_match.start()])
-        if name_candidate:
-            first_name, last_name, consumed_name = name_candidate
-            fields["first_name"] = first_name
-            fields["last_name"] = last_name
-            working = _remove_first(working, consumed_name)
-            consumed_texts.append(consumed_name)
-
-        working = _remove_first(working, email_match.group(0))
-        consumed_texts.append(email_match.group(0))
-
-    while True:
-        website_match = WEBSITE_PATTERN.search(working)
-        if not website_match:
-            break
-        website = WebsiteParser.parse(website_match.group(0))
-        if website:
-            fields["websites"].append(website)
-        working = _remove_first(working, website_match.group(0))
-        consumed_texts.append(website_match.group(0))
-
-    if not fields["phone"]:
-        phone_match = _find_phone_match(working)
-        if phone_match:
-            phone = PhoneParser.parse(phone_match.group(0))
-            if phone:
-                fields["phone"] = phone
-                working = _remove_first(working, phone_match.group(0))
-                consumed_texts.append(phone_match.group(0))
-
-    if not fields["job_title"]:
-        title_match = _find_title_match(working)
-        if title_match:
-            title, consumed_title = title_match
-            fields["job_title"] = title
-            working = _remove_first(working, consumed_title)
-            consumed_texts.append(consumed_title)
-
-    residual_segments = _residual_segments(segments, consumed_texts)
-
-    if not fields["first_name"]:
-        name_candidate = _pick_name_segment(residual_segments)
-        if name_candidate:
-            first_name, last_name, consumed_name = name_candidate
-            fields["first_name"] = first_name
-            fields["last_name"] = last_name
-            working = _remove_first(working, consumed_name)
-            consumed_texts.append(consumed_name)
-
-    if not fields["first_name"]:
-        split_fields = _split_name_company(_clean_text(working))
-        if split_fields:
-            first_name, last_name, company_name = split_fields
-            fields["first_name"] = first_name
-            fields["last_name"] = last_name
-            fields["company"] = company_name
-
-    company = _company_from_residual(working, fields["websites"])
-    if not fields["company"] and company:
-        fields["company"] = company
-
-
-@dataclass
-class _Piece:
-    """Text left in one segment, or in a fragment of it, during extraction.
-
-    ``touched`` is True once any field has been cut out of the segment, so an
-    untouched piece is exactly what the caller passed.
-    """
-
-    text: str
-    segment: int
-    touched: bool = False
-
-
-def _build_pieces(segments: List[str]) -> List[_Piece]:
-    """Turn normalized segments into pieces, one per segment.
-
-    Unquoted shell input arrives one word per argument. When every segment is a
-    single word the input has no boundaries at all and is treated as one
-    string, exactly as before. Otherwise every segment is its own piece; the
-    only place one-word segments are rejoined is the name fallback
-    (``_name_from_word_run``).
-    """
-    if len(segments) > 1:
-        segments = [segment for segment in segments if not _is_signoff(segment)]
-    if len(segments) > 1 and all(len(segment.split()) == 1 for segment in segments):
-        return [_Piece(_join_segments(segments), 0)]
-    return [_Piece(segment, index) for index, segment in enumerate(segments)]
+    return parse_contact(arguments).best.fields
 
 
 def _is_signoff(text: str) -> bool:
     return bool(SIGNOFF_PATTERN.match(text.strip()))
-
-
-def _parse_segmented(pieces: List[_Piece], fields: Dict[str, Any]) -> None:
-    """Parse multi-segment input; every field stays inside its own segment."""
-    for index, piece in enumerate(pieces):
-        email_match = EMAIL_PATTERN.search(piece.text)
-        if not email_match:
-            continue
-        email_text = next((part for part in email_match.groups() if part), email_match.group(0))
-        fields["email"] = EmailParser.parse(email_match.group(0)) or email_text
-
-        prefix = piece.text[:email_match.start()]
-        name_candidate = _name_before_email(prefix)
-        if name_candidate:
-            first_name, last_name, consumed_name = name_candidate
-            fields["first_name"] = first_name
-            fields["last_name"] = last_name
-            cut = prefix.lower().rfind(consumed_name.lower())
-            if cut != -1:
-                prefix = prefix[:cut] + prefix[cut + len(consumed_name):]
-
-        pieces[index:index + 1] = _fragments(piece, [prefix, piece.text[email_match.end():]])
-        break
-
-    index = 0
-    while index < len(pieces):
-        piece = pieces[index]
-        website_match = WEBSITE_PATTERN.search(piece.text)
-        if not website_match:
-            index += 1
-            continue
-        website = WebsiteParser.parse(website_match.group(0))
-        if website:
-            fields["websites"].append(website)
-        pieces[index:index + 1] = _split_piece(piece, website_match.start(), website_match.end())
-
-    for index, piece in enumerate(pieces):
-        phone_match = _find_phone_match(piece.text)
-        if not phone_match:
-            continue
-        fields["phone"] = PhoneParser.parse(phone_match.group(0))
-        pieces[index:index + 1] = _split_piece(piece, phone_match.start(), phone_match.end())
-        break
-
-    title_hit = _find_title_in_pieces(pieces)
-    if title_hit:
-        index, start, end, title = title_hit
-        fields["job_title"] = title
-        pieces[index:index + 1] = _split_piece(pieces[index], start, end)
-
-    if not fields["first_name"]:
-        name_candidate = _pick_name_segment(
-            [piece.text for piece in pieces if _normalize_word(piece.text) not in FIELD_LABELS]
-        )
-        word_run = None
-        if not name_candidate or not name_candidate[1]:
-            word_run = _name_from_word_run(pieces)
-        if word_run:
-            first_name, last_name, run = word_run
-            fields["first_name"] = first_name
-            fields["last_name"] = last_name
-            pieces[run[0]:run[-1] + 1] = []
-        elif name_candidate:
-            first_name, last_name, consumed_name = name_candidate
-            fields["first_name"] = first_name
-            fields["last_name"] = last_name
-            for index, piece in enumerate(pieces):
-                if piece.text == consumed_name:
-                    del pieces[index]
-                    break
-
-    fields["company"] = _pick_company_piece(pieces, fields["email"], fields["websites"])
-
-
-def _name_from_word_run(pieces: List[_Piece]) -> Optional[Tuple[str, str, List[int]]]:
-    """Rejoin consecutive one-word arguments into the person's name.
-
-    Used only when no single argument holds a full name: ``jodie new Jane Doe
-    jane@example.com ...`` typed without quotes passes "Jane" and "Doe" as two
-    arguments. Returns ``(first, last, piece indices)`` for the first run of
-    two or more untouched one-word arguments that reads as a name.
-    """
-    runs: List[List[int]] = []
-    run: List[int] = []
-    for index, piece in enumerate(pieces):
-        single = (
-            not piece.touched
-            and len(piece.text.split()) == 1
-            and _normalize_word(piece.text) not in FIELD_LABELS
-        )
-        if single and run and pieces[run[-1]].segment == piece.segment - 1:
-            run.append(index)
-            continue
-        if len(run) >= 2:
-            runs.append(run)
-        run = [index] if single else []
-    if len(run) >= 2:
-        runs.append(run)
-
-    for run in runs:
-        text = " ".join(pieces[index].text for index in run)
-        if _looks_like_company(text):
-            continue
-        first_name, last_name = NameParser.parse(text)
-        if last_name and _plausible_name(text, first_name, last_name):
-            return first_name, last_name, run
-    return None
-
-
-def _split_piece(piece: _Piece, start: int, end: int) -> List[_Piece]:
-    """Cut ``piece.text[start:end]`` out, keeping both sides as fragments."""
-    return _fragments(piece, [piece.text[:start], piece.text[end:]])
-
-
-def _fragments(piece: _Piece, texts: List[str]) -> List[_Piece]:
-    fragments = []
-    for text in texts:
-        cleaned = _clean_fragment(text)
-        if cleaned:
-            fragments.append(_Piece(cleaned, piece.segment, touched=True))
-    return fragments
 
 
 def _clean_fragment(text: str) -> str:
@@ -388,56 +152,6 @@ def _clean_fragment(text: str) -> str:
     while words and words[-1].lower() in EDGE_CONNECTORS:
         words.pop()
     return " ".join(words).strip(FRAGMENT_EDGE_CHARS)
-
-
-def _find_title_in_pieces(pieces: List[_Piece]) -> Optional[Tuple[int, int, int, str]]:
-    """Find the best title across pieces.
-
-    Returns ``(piece index, start, end, title)`` with offsets into the piece
-    text. Each piece is split into parts at separators (comma, ``|``, ``at``,
-    dashes); a title is looked for inside one part and may then absorb
-    neighbouring parts that are made only of title words (``VP, Engineering``).
-
-    A part with a business term is a company first: it gives up a title only
-    as a last resort, and only an unambiguous one at its edge
-    (``CEO Acme Inc``). Among the rest, preference goes to a title made only of
-    title vocabulary (``Analyst`` over ``President Foods``), then one covering
-    its whole part, then a longer title, then an earlier argument.
-    """
-    best = None
-    best_key = None
-    order = 0
-    for index, piece in enumerate(pieces):
-        spans = _part_spans(piece.text)
-        for part_index, (part_start, part_end) in enumerate(spans):
-            order += 1
-            part = piece.text[part_start:part_end]
-            company_like = _looks_like_company(part)
-            if company_like:
-                span = _title_span_in_company(part)
-            else:
-                span = _title_span_in_part(part)
-                if span and _is_surname_not_title(part, *span):
-                    span = None
-            if not span:
-                continue
-            start, end = span[0] + part_start, span[1] + part_start
-            if not company_like:
-                start, end = _absorb_title_parts(piece.text, spans, part_index, start, end)
-            raw = piece.text[start:end]
-            title = TitleParser.parse(raw) or raw
-            covers_part = start <= part_start and end >= part_end
-            key = (
-                not company_like,
-                _all_title_words(raw),
-                covers_part,
-                len(raw.split()),
-                -order,
-            )
-            if best_key is None or key > best_key:
-                best = (index, start, end, title)
-                best_key = key
-    return best
 
 
 def _is_surname_not_title(part: str, start: int, end: int) -> bool:
@@ -496,14 +210,22 @@ def _title_span_in_company(part: str) -> Optional[Tuple[int, int]]:
     return start, end
 
 
-def _title_span_in_part(part: str) -> Optional[Tuple[int, int]]:
+def _title_span_in_part(
+    part: str, extend: bool = True
+) -> Optional[Tuple[Tuple[int, int], Optional[Tuple[int, int]]]]:
     """Locate the title inside one part and grow it over adjacent title words.
 
-    The part is one the caller passed as (part of) its own argument, so a
-    title that starts the part with a seniority word (``VP``, ``Head``,
-    ``Director``, ``Chief``...) takes the rest of the part as well, so unknown
-    functions such as ``VP Customer Experience`` stay whole. The rest is not
-    taken when it holds a business term, a digit, or more than four words.
+    Returns ``(span, core)``. ``span`` is the title; ``core`` is None unless
+    the title was extended to the end of the part, in which case it is the
+    shorter span the vocabulary recognised on its own.
+
+    With ``extend`` (the part is one the caller passed as its own argument or
+    line), a title that starts the part with a seniority word (``VP``,
+    ``Head``, ``Director``, ``Chief``...) takes the rest of the part as well,
+    so unknown functions such as ``VP Customer Experience`` and long titles
+    such as ``Head of Corporate Development & Strategic Partnerships`` stay
+    whole. The rest is not taken when it holds a business term or a digit, or
+    when the part is longer than ten words.
     """
     match = _find_title_match(part)
     if match:
@@ -534,17 +256,19 @@ def _title_span_in_part(part: str) -> Optional[Tuple[int, int]]:
         inner.pop(0)
         start = inner[0][0]
 
-    if inner and start == tokens[0][0] and LEADING_SENIORITY.match(part[start:end]):
+    core = None
+    if extend and inner and start == tokens[0][0] and LEADING_SENIORITY.match(part[start:end]):
         rest = part[end:].split()
         if (
-            0 < len(rest) <= 4
-            and len(tokens) <= 6
+            rest
+            and len(tokens) <= MAX_TITLE_WORDS
             and not _looks_like_company(" ".join(rest))
             and not any(char.isdigit() for char in "".join(rest))
         ):
+            core = (start, end)
             end = len(part.rstrip())
 
-    return start, end
+    return (start, end), core
 
 
 def _absorb_title_parts(
@@ -585,35 +309,6 @@ def _all_title_words(text: str) -> bool:
     )
 
 
-def _pick_company_piece(
-    pieces: List[_Piece], email: Optional[str], websites: List[str]
-) -> Optional[str]:
-    """Choose the company from exactly one leftover piece.
-
-    Preference, in order: a piece that is not pure title vocabulary, one no
-    other extraction touched (the argument exactly as passed), one matching the
-    email or website domain, one with a business term; ties go to the earliest
-    argument. Every other leftover is dropped rather than appended.
-    """
-    domains = _domain_labels(email, websites)
-    best = None
-    best_key = None
-    for piece in pieces:
-        text = _clean_fragment(piece.text)
-        if not _usable_company_text(text):
-            continue
-        key = (
-            not _all_title_words(text),
-            not piece.touched,
-            _matches_domain(text, domains),
-            _looks_like_company(text),
-        )
-        if best_key is None or key > best_key:
-            best = text
-            best_key = key
-    return best
-
-
 def _usable_company_text(text: str) -> bool:
     if not text or not any(char.isalpha() for char in text):
         return False
@@ -624,47 +319,26 @@ def _usable_company_text(text: str) -> bool:
     return not BARE_DOMAIN.match(text)
 
 
-def _domain_labels(email: Optional[str], websites: List[str]) -> List[str]:
-    domains = []
-    if email and "@" in email:
-        domain = email.split("@", 1)[1].lower()
-        if domain not in WEBMAIL_DOMAINS:
-            domains.append(domain)
-    for url in websites:
-        domains.append(url.split("//")[-1].split("/")[0].lower())
+def _normalize_arguments(arguments: Any) -> List[Tuple[str, str]]:
+    """Split the input into segments: one per argument, and per line inside it.
 
-    labels = []
-    for domain in domains:
-        if domain.startswith("www."):
-            domain = domain[4:]
-        label = domain.split(".")[0]
-        if len(label) >= 3:
-            labels.append(label)
-    return labels
-
-
-def _matches_domain(text: str, labels: List[str]) -> bool:
-    squashed = re.sub(r'[^a-z0-9]', '', text.lower())
-    if not squashed:
-        return False
-    return any(label in squashed or squashed in label for label in labels)
-
-
-def _normalize_arguments(arguments: Any) -> List[str]:
+    Returns ``(text, boundary)`` pairs; ``boundary`` is ``"argument"`` for the
+    first line of an argument and ``"line"`` for each later line of the same
+    argument (a pasted block or a multi-line shell string).
+    """
     if arguments is None:
         return []
     if isinstance(arguments, str):
         arguments = [arguments]
 
-    segments: List[str] = []
+    segments: List[Tuple[str, str]] = []
     for arg in arguments:
-        # A single argument may itself contain several fields separated by
-        # newlines (e.g. a pasted block or a multi-line shell string). Treat
-        # each line as its own segment so per-field structure is preserved.
+        boundary = "argument"
         for line in str(arg).splitlines():
             cleaned = _strip_wrapping_quotes(line.strip())
             if cleaned:
-                segments.append(cleaned)
+                segments.append((cleaned, boundary))
+                boundary = "line"
     return segments
 
 
@@ -676,39 +350,8 @@ def _strip_wrapping_quotes(text: str) -> str:
     return text
 
 
-def _join_segments(segments: Iterable[str]) -> str:
-    return _clean_text(" ".join(segments))
-
-
 def _clean_text(text: str) -> str:
     return re.sub(r'\s+', ' ', text or '').strip()
-
-
-def _remove_first(text: str, needle: str) -> str:
-    if not needle:
-        return _clean_text(text)
-
-    index = text.lower().find(needle.lower())
-    if index == -1:
-        return _clean_text(text)
-
-    return _clean_text(f"{text[:index]} {text[index + len(needle):]}")
-
-
-def _name_before_email(prefix: str) -> Optional[Tuple[str, str, str]]:
-    candidate = prefix.strip().strip("<")
-    if not candidate:
-        return None
-
-    parts = re.split(r'[\n\r|•·;,:\u2013\u2014]+', candidate)
-    candidate = parts[-1].strip()
-    if not candidate:
-        return None
-
-    first_name, last_name = NameParser.parse(candidate)
-    if _plausible_name(candidate, first_name, last_name):
-        return first_name, last_name, candidate
-    return None
 
 
 def _find_phone_match(text: str) -> Optional[re.Match]:
@@ -719,7 +362,9 @@ def _find_phone_match(text: str) -> Optional[re.Match]:
     return None
 
 
+@functools.lru_cache(maxsize=4096)
 def _find_title_match(text: str) -> Optional[Tuple[str, str]]:
+    """Return ``(title, raw text matched)`` for the first title phrase in ``text``."""
     text = text or ""
 
     connector_match = re.search(
@@ -737,9 +382,8 @@ def _find_title_match(text: str) -> Optional[Tuple[str, str]]:
         raw = function_match.group(0)
         return TitleParser.parse(raw) or raw, raw
 
-    for title in _title_candidates():
-        pattern = r'(?<!\w)' + re.escape(title).replace(r'\ ', r'\s+') + r'(?!\w)'
-        match = re.search(pattern, text, re.IGNORECASE)
+    for pattern in _title_patterns():
+        match = pattern.search(text)
         if match:
             raw = _expand_compound_title(text, match)
             return TitleParser.parse(raw) or raw, raw
@@ -753,72 +397,44 @@ def _expand_compound_title(text: str, match: re.Match) -> str:
     Handles roles such as "CEO & Co-founder" so the whole expression is
     treated as the title rather than leaving the other half as company text.
     """
-    token_alt = "|".join(
-        re.escape(title).replace(r"\ ", r"\s+") for title in _title_candidates()
-    )
-    connector = r"\s*(?:&|\+|/|,|\band\b)\s*"
-    compound = re.compile(
-        rf"(?<!\w)(?:{token_alt})(?:{connector}(?:{token_alt}))+(?!\w)",
-        re.IGNORECASE,
-    )
+    compound = _compound_title_pattern()
     for span in compound.finditer(text):
         if span.start() <= match.start() and span.end() >= match.end():
             return span.group(0)
     return match.group(0)
 
 
-def _title_candidates() -> List[str]:
+@functools.lru_cache(maxsize=1)
+def _compound_title_pattern() -> "re.Pattern[str]":
+    token_alt = "|".join(
+        re.escape(title).replace(r"\ ", r"\s+") for title in _title_candidates()
+    )
+    connector = r"\s*(?:&|\+|/|,|\band\b)\s*"
+    return re.compile(
+        rf"(?<!\w)(?:{token_alt})(?:{connector}(?:{token_alt}))+(?!\w)",
+        re.IGNORECASE,
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _title_patterns() -> Tuple["re.Pattern[str]", ...]:
+    return tuple(
+        re.compile(r'(?<!\w)' + re.escape(title).replace(r'\ ', r'\s+') + r'(?!\w)', re.IGNORECASE)
+        for title in _title_candidates()
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _title_candidates() -> Tuple[str, ...]:
     candidates = set(TitleParser.COMMON_TITLES)
     for prefix in TitleParser.PREFIXES:
         for title in TitleParser.COMMON_TITLES:
             if not title.startswith(prefix + " "):
                 candidates.add(f"{prefix} {title}")
-    return sorted(candidates, key=lambda value: (len(value.split()), len(value)), reverse=True)
+    return tuple(sorted(candidates, key=lambda value: (len(value.split()), len(value), value), reverse=True))
 
 
-def _residual_segments(segments: List[str], consumed_texts: List[str]) -> List[str]:
-    residuals = []
-    for segment in segments:
-        residual = segment
-        for consumed in sorted(consumed_texts, key=len, reverse=True):
-            residual = _remove_first(residual, consumed)
-        residual = _clean_text(residual)
-        if residual:
-            residuals.append(residual)
-    return residuals
-
-
-def _pick_name_segment(segments: List[str]) -> Optional[Tuple[str, str, str]]:
-    best_candidate = None
-    best_score = 0
-
-    for segment in segments:
-        if EmailParser.parse(segment) or WebsiteParser.parse(segment) or PhoneParser.parse(segment):
-            continue
-        if _looks_like_company(segment):
-            continue
-
-        first_name, last_name = NameParser.parse(segment)
-        if not _plausible_name(segment, first_name, last_name):
-            continue
-
-        score = 1
-        if first_name:
-            score += 1
-        if last_name:
-            score += 2
-        # Particles, honorifics and suffixes are strong evidence of a person's
-        # name, so a long name that has them scores like a short one.
-        if len(segment.split()) <= 3 or _name_word_count(segment) < len(segment.split()):
-            score += 1
-
-        if score > best_score:
-            best_candidate = (first_name, last_name, segment)
-            best_score = score
-
-    return best_candidate
-
-
+@functools.lru_cache(maxsize=2048)
 def _name_word_count(text: str) -> int:
     """Count the words of a person's name that are names themselves.
 
@@ -861,50 +477,25 @@ def _looks_like_company(text: str) -> bool:
     return bool(words & BUSINESS_TERMS)
 
 
-def _company_from_residual(text: str, websites: List[str]) -> Optional[str]:
-    residual = _clean_text(text).strip(" ,;|-")
-    if not residual:
-        return None
+def _split_name_company(text: str) -> Optional[Tuple[str, str]]:
+    """Split free text with no separators into ``(name, company)``.
 
-    if websites:
-        for url in websites:
-            domain = url.split("//")[-1].split("/")[0].lower()
-            if residual.lower() in domain or domain in residual.lower():
-                return residual
-
-    return residual
-
-
-def _split_name_company(text: str) -> Optional[Tuple[str, str, str]]:
+    Only text with a business term from the fourth word on is split
+    (``Jane Doe Acme Labs``): the company is the business term with up to two
+    words in front of it, the name is what comes before.
+    """
     words = text.split()
-    if len(words) < 3:
+    business_index = next(
+        (index for index, word in enumerate(words) if word.lower().strip(".,") in BUSINESS_TERMS),
+        None,
+    )
+    if business_index is None or business_index < 3:
         return None
 
-    business_index = None
-    for index, word in enumerate(words):
-        if word.lower().strip(".,") in BUSINESS_TERMS:
-            business_index = index
-            break
-
-    if business_index is not None and business_index >= 3:
-        company_start = max(2, business_index - 2)
-        name_text = " ".join(words[:company_start])
-        company_text = " ".join(words[company_start:])
-    else:
-        return None
-
+    company_start = max(2, business_index - 2)
+    name_text = " ".join(words[:company_start])
+    company_text = " ".join(words[company_start:])
     first_name, last_name = NameParser.parse(name_text)
     if _plausible_name(name_text, first_name, last_name) and len(company_text.split()) >= 2:
-        return first_name, last_name, company_text
+        return name_text, company_text
     return None
-
-
-def _company_from_email(email: str) -> Optional[str]:
-    if not email or "@" not in email:
-        return None
-
-    domain = email.split("@", 1)[1].lower()
-    if domain in WEBMAIL_DOMAINS:
-        return None
-
-    return domain.split(".")[0].title()

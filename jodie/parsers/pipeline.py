@@ -10,8 +10,8 @@ from .extractor import parse_contact_fields
 class ParserPipeline:
     """Orchestrates parsers to extract contact fields from text.
 
-    The pipeline delegates to the shared extract-and-remove parser used by
-    CLI auto mode, then wraps values in ParseResult objects.
+    The pipeline delegates to the interpreter used by CLI auto mode
+    (``parse_contact_fields``), then wraps values in ParseResult objects.
     """
 
     @classmethod

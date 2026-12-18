@@ -10,7 +10,7 @@ A parser is any callable ``parse_fn(args, flags)``:
 It returns either a fields dict, or ``(fields, is_ambiguous)`` for a parser
 that can report an ambiguity. ``adapt`` is the one place that turns either
 shape into the four scored fields, so a new parser only needs its own
-``parse_fn``. ``parse_current`` wraps today's ``parse_contact_fields``.
+``parse_fn``. ``parse_current`` wraps today's ``parse_contact``.
 
 Scoring compares values case-insensitively with whitespace collapsed, and
 treats ``None`` and ``""`` alike. The as-typed order is always tried first.
@@ -27,22 +27,15 @@ from .contacts import CONTACTS, FIELDS, EvalContact
 Fields = Dict[str, Optional[str]]
 ParseFn = Callable[[List[str], Dict[str, str]], Any]
 
-# How each flag field overrides parsed output in the CLI today.
-_FLAG_KEYS = {"first_name": "first_name", "last_name": "last_name",
-              "company": "company", "title": "job_title", "email": "email"}
+def parse_current(args: List[str], flags: Dict[str, str]) -> Tuple[Dict[str, Any], bool]:
+    """Today's parser: ``parse_contact`` with the flags passed as constraints.
 
-
-def parse_current(args: List[str], flags: Dict[str, str]) -> Dict[str, Any]:
-    """Today's parser: ``parse_contact_fields`` then each flag replaces its field.
-
-    This mirrors the overlay step of ``jodie new`` without importing the CLI.
+    Returns ``(fields of the best reading, whether the input is ambiguous)``.
     """
-    from jodie.parsers.extractor import parse_contact_fields
+    from jodie.parsers.interpreter import parse_contact
 
-    fields = parse_contact_fields(list(args))
-    for name, value in flags.items():
-        fields[_FLAG_KEYS[name]] = value
-    return fields
+    outcome = parse_contact(list(args), dict(flags))
+    return outcome.best.fields, outcome.is_ambiguous
 
 
 def adapt(result: Any) -> Tuple[Fields, bool]:

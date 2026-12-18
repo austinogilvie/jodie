@@ -55,7 +55,10 @@ def test_long_name_without_company_argument(name, first, last):
     fields = parse_contact_fields([name, "jane@example.com"])
 
     assert (fields["first_name"], fields["last_name"]) == (first, last)
-    assert fields["company"] == "Example"
+    # example.com is a reserved domain with no registrable label (spec #15):
+    # nothing is inferred from it. A work domain still gives the company.
+    assert fields["company"] is None
+    assert parse_contact_fields([name, "jane@acme.example.com"])["company"] == "Acme"
 
 
 @pytest.mark.parametrize(("name", "first", "last"), LONG_NAMES)

@@ -101,7 +101,7 @@ def test_evaluation_set_is_well_formed():
 
 
 def test_report_for_current_parser():
-    # No numeric gate: the 0.2.0 parser is expected to get many of these wrong.
+    # No numeric gate: the report is for finding errors, not for passing a threshold.
     report = evaluate(parse_current, max_orders=1)
     assert report.contacts == len(CONTACTS)
     assert report.orders == len(CONTACTS)

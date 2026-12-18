@@ -78,3 +78,34 @@ def test_replay_history(tmp_path):
     assert "cli-main-imported: False" in out
 
     assert sorted(p.name for p in tmp_path.iterdir()) == before
+
+
+def test_replay_against_another_source_tree(tmp_path):
+    """``--old-root`` runs the old parser from a different checkout, in a child process."""
+    old_tree = tmp_path / "old"
+    package = old_tree / "jodie" / "parsers"
+    package.mkdir(parents=True)
+    (old_tree / "jodie" / "__init__.py").write_text("", encoding="utf-8")
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "extractor.py").write_text(
+        "def parse_contact_fields(arguments):\n"
+        "    return {'first_name': 'Old', 'company': ' '.join(arguments)}\n",
+        encoding="utf-8",
+    )
+    history = tmp_path / "history.txt"
+    history.write_text(HISTORY, encoding="utf-8")
+    before = sorted(p.name for p in tmp_path.iterdir())
+
+    result = _run(history, "--command-names", "jodie,addcontact", "--old-root", str(old_tree))
+    assert result.returncode == 0, result.stderr
+    out = result.stdout
+    assert "5 invocations, 4 distinct, 4 differ" in out
+    assert "first_name: 'Old' -> 'Jane'" in out
+    assert "first_name: 'Old' -> 'Karen'" in out
+    assert "cli-main-imported: False" in out
+    assert sorted(p.name for p in tmp_path.iterdir()) == before
+    assert not list(old_tree.rglob("*.txt"))
+
+    missing = _run(history, "--old-root", str(tmp_path / "absent"))
+    assert missing.returncode != 0
+    assert "is not a directory" in missing.stderr + missing.stdout
