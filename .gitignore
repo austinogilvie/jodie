@@ -154,3 +154,7 @@ jodie-call-history.txt
 .wrangler/
 scripts/
 tmp/*
+
+# Claude Code: per-session worktrees and local settings
+.claude/worktrees/
+.claude/settings.local.json
