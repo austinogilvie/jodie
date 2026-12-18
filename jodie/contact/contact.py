@@ -237,6 +237,26 @@ class Contact:
         )
         return result.returncode == 0
 
+    def missing_required_fields(self) -> List[str]:
+        """
+        List the required fields this contact is missing, in a fixed order.
+
+        A contact needs a first name, a last name, and at least one contact
+        method (email or phone). An empty list means the contact can be saved.
+
+        Returns:
+            List[str]: Human-readable names of the missing fields, drawn from
+            "first name", "last name" and "an email or phone".
+        """
+        missing: List[str] = []
+        if not self.contact.givenName():
+            missing.append("first name")
+        if not self.contact.familyName():
+            missing.append("last name")
+        if not (self.contact.emailAddresses() or self.contact.phoneNumbers()):
+            missing.append("an email or phone")
+        return missing
+
     def save(self) -> 'Contact':
         """
         Validate required fields and try to save to Contacts.app / Apple Address Book.
@@ -248,15 +268,11 @@ class Contact:
             ValueError: If required fields (first name, last name, and either email or phone) are missing
             Exception: If the save operation fails
         """
-        # Check that we have first name, last name, and at least one contact method (email or phone)
-        has_first_name = bool(self.contact.givenName())
-        has_last_name = bool(self.contact.familyName())
-        has_email = bool(self.contact.emailAddresses())
-        has_phone = bool(self.contact.phoneNumbers())
-
-        if not (has_first_name and has_last_name and (has_email or has_phone)):
+        missing = self.missing_required_fields()
+        if missing:
             raise ValueError(
-                "Missing required fields. First name, last name, and at least one contact method (email or phone) are required.")
+                f"Missing required fields: {', '.join(missing)}. First name, last name, "
+                "and at least one contact method (email or phone) are required.")
 
         store: CNContactStore = CNContactStore.alloc().init()
         request: CNSaveRequest = CNSaveRequest.alloc().init()

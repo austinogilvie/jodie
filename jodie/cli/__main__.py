@@ -1,184 +1,228 @@
 #!/usr/bin/env python3
 # jodie/cli/__main__.py
+"""Command line entry point for ``jodie new``.
+
+Every input mode resolves contact fields through one path:
+
+1. Read the text, if any: positional TEXT, the clipboard (``--paste``) or
+   stdin (``--stdin``).
+2. Parse that text with ``parse_contact_fields`` to get the base fields.
+3. Overlay each field flag that is set, replacing the parsed value.
+4. Preview (``--dry-run``), or validate and save.
+
+``--explicit`` keeps its strict positional behaviour and skips steps 1 to 3.
+"""
 import sys
+from typing import Any, Dict, Iterable, List, Optional
+
 from docopt import docopt
-from nameparser import HumanName
+
 import jodie
 from jodie.cli.__doc__ import __version__, __description__, __url__, __doc__
 
 COMMANDS = ('new',)
-UTILITY_FLAGS = ('--auto', '--explicit', '--help', '--version', '--dry-run', '--paste', '--stdin')
 
-def detect_argument_mode(args):
-    """
-    Mode priority:
-    1. --explicit -> positional (strict order)
-    2. Named flags -> named mode
-    3. TEXT arguments -> auto (default)
-    """
-    # --explicit forces positional mode
-    if args.get('--explicit'):
-        return "positional"
+FIELD_KEYS = (
+    'first_name', 'last_name', 'email', 'phone',
+    'job_title', 'company', 'websites', 'note',
+)
 
-    # Check for named options (excluding utility flags)
-    named_options = {k: v for k, v in args.items()
-                     if k.startswith('--') and k not in UTILITY_FLAGS}
+# Flags (with their aliases) that set a single scalar field.
+FIRST_NAME_FLAGS = ('--first', '--first-name', '--firstname')
+LAST_NAME_FLAGS = ('--last', '--last-name', '--lastname')
+FULL_NAME_FLAGS = ('--full-name', '--name')
+WEBSITE_FLAGS = ('--websites', '--website')
+SCALAR_FLAGS = {
+    'email': ('--email',),
+    'phone': ('--phone',),
+    'job_title': ('--title',),
+    'company': ('--company',),
+}
 
-    if any(named_options.values()):
-        return "named"
 
-    # Default: bare args -> auto-parse
-    if args.get('TEXT'):
-        return "auto"
+class CliError(Exception):
+    """A user-facing error, reported as one line on stderr with exit status 1."""
 
-    return "positional"
 
 def parse_auto(arguments):
     return jodie.parsers.parse_contact_fields(arguments)
 
 
-def main():
-    first, last, email, phone, title, company, websites, note = (None,) * 8
+def _flag(args: Dict[str, Any], *names: str) -> Optional[str]:
+    """Return the first non-blank value among the given flag aliases."""
+    for name in names:
+        value = args.get(name)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
 
-    args = docopt(__doc__, version=__version__)
 
-    # Handle --paste: read from clipboard and parse
-    if args.get('--paste'):
-        from jodie.input import read_clipboard, SignaturePreprocessor
-        text = read_clipboard()
-        preprocessed = SignaturePreprocessor.preprocess(text)
-        fields = parse_auto(preprocessed)
-        if fields:
-            if fields.get('first_name'):
-                human_name = HumanName(f"{fields['first_name']} {fields['last_name']}".strip())
-                if human_name:
-                    first, last = human_name.first, human_name.last
-            email = fields.get('email')
-            phone = fields.get('phone')
-            title = fields.get('job_title')
-            company = fields.get('company')
-            websites = fields.get('websites')
-        if args.get('--company'):
-            company = args.get('--company')
+def _split_websites(value: Optional[str]) -> List[str]:
+    if not value:
+        return []
+    return [url.strip() for url in value.split(',') if url.strip()]
 
-    # Handle --stdin: read from stdin and parse
-    elif args.get('--stdin'):
-        from jodie.input import read_stdin, SignaturePreprocessor
-        text = read_stdin()
-        preprocessed = SignaturePreprocessor.preprocess(text)
-        fields = parse_auto(preprocessed)
-        if fields:
-            if fields.get('first_name'):
-                human_name = HumanName(f"{fields['first_name']} {fields['last_name']}".strip())
-                if human_name:
-                    first, last = human_name.first, human_name.last
-            email = fields.get('email')
-            phone = fields.get('phone')
-            title = fields.get('job_title')
-            company = fields.get('company')
-            websites = fields.get('websites')
-        if args.get('--company'):
-            company = args.get('--company')
 
-    else:
-        # Standard mode detection for non-paste/stdin
-        mode = detect_argument_mode(args)
+def _dedupe(items: Iterable[str]) -> List[str]:
+    seen = set()
+    result = []
+    for item in items:
+        if item and item not in seen:
+            seen.add(item)
+            result.append(item)
+    return result
 
-        if mode == "auto":
-            fields = parse_auto(args['TEXT'])
-            if fields:
-                if fields.get('first_name'):
-                    human_name = HumanName(f"{fields['first_name']} {fields['last_name']}".strip())
-                    if human_name:
-                        first, last = human_name.first, human_name.last
 
-                email = fields.get('email')
-                phone = fields.get('phone')
-                title = fields.get('job_title')
-                company = fields.get('company')
-                websites = fields.get('websites')
+def read_text(args: Dict[str, Any]) -> Optional[List[str]]:
+    """Return the contact text segments for this invocation, or None.
 
-        elif mode == "positional":
-            try:
-                full_name = args['NAME']
-                first, last = jodie.parsers.NameParser.parse(full_name)
-                email = jodie.parsers.EmailParser.parse(args['EMAIL'])
-            except Exception as e:
-                sys.stderr.write(
-                    f"Error processing positional arguments: {str(e)}\n")
-                sys.exit(1)
-            company = args.get('COMPANY')
-            title = args.get('TITLE')
+    docopt's usage patterns already make TEXT, ``--paste`` and ``--stdin``
+    mutually exclusive, so at most one source is present.
+    """
+    if args.get('--paste') or args.get('--stdin'):
+        from jodie.input import read_clipboard, read_stdin, SignaturePreprocessor
+        reader = read_clipboard if args.get('--paste') else read_stdin
+        try:
+            raw = reader()
+        except RuntimeError as e:
+            raise CliError(str(e).lower()) from e
+        return SignaturePreprocessor.preprocess(raw)
+    return args.get('TEXT') or None
 
-        elif mode == "named":
-            try:
-                # Handle first name aliases: --first, --first-name, --firstname
-                first = args.get('--first') or args.get('--first-name') or args.get('--firstname')
-                # Handle last name aliases: --last, --last-name, --lastname
-                last = args.get('--last') or args.get('--last-name') or args.get('--lastname')
-                # Handle full name aliases: --full-name, --name
-                full = args.get('--full-name') or args.get('--name')
-                if full:
-                    parts = full.split()
-                    if first is None:
-                        first = parts[0].strip()
-                    if last is None:
-                        last = ' '.join(parts[1:]).strip()
-                email = args.get('--email')
-                phone = args.get('--phone')
-                title = args.get('--title')
-                company = args.get('--company')
-                # Handle websites aliases: --websites, --website
-                websites = args.get('--websites') or args.get('--website')
-                if websites and isinstance(websites, str):
-                    # Only split if it's a string (from command line)
-                    websites = [url.strip() for url in websites.split(',')]
-                # --linkedin is just another website; get_label_for_website
-                # labels any linkedin.com URL as "LinkedIn" automatically.
-                linkedin_url = args.get('--linkedin')
-                if linkedin_url:
-                    if websites is None:
-                        websites = []
-                    elif isinstance(websites, str):
-                        websites = [websites]
-                    websites.append(linkedin_url.strip())
 
-            except Exception as e:
-                sys.stderr.write(f"Error processing named arguments: {str(e)}\n")
-                sys.exit(1)
+def _resolve_explicit(args: Dict[str, Any]) -> Dict[str, Any]:
+    """Strict positional mode: EMAIL NAME [COMPANY] [TITLE]. Flags are not read."""
+    fields: Dict[str, Any] = dict.fromkeys(FIELD_KEYS)
+    try:
+        fields['first_name'], fields['last_name'] = jodie.parsers.NameParser.parse(args['NAME'])
+        fields['email'] = jodie.parsers.EmailParser.parse(args['EMAIL'])
+    except Exception as e:
+        raise CliError(f"error processing positional arguments: {e}") from e
+    fields['company'] = args.get('COMPANY')
+    fields['job_title'] = args.get('TITLE')
+    return fields
 
-    # Handle dry-run preview
-    if args.get('--dry-run'):
-        from jodie.cli.preview import format_preview
-        fields = {
-            'first_name': first,
-            'last_name': last,
-            'email': email,
-            'phone': phone,
-            'job_title': title,
-            'company': company,
-            'websites': websites,
-            'note': note
-        }
-        preview = format_preview(fields)
-        sys.stdout.write(preview + "\n")
-        sys.exit(0)
 
-    c = jodie.contact.Contact(
-        first_name=first,
-        last_name=last,
-        email=email,
-        phone=phone,
-        job_title=title,
-        company=company,
-        websites=websites,
-        note=note
-    )
+def _overlay_flags(fields: Dict[str, Any], args: Dict[str, Any]) -> None:
+    """Replace parsed values with the value of each field flag that is set."""
+    full_name = _flag(args, *FULL_NAME_FLAGS)
+    if full_name:
+        fields['first_name'], fields['last_name'] = jodie.parsers.NameParser.parse(full_name)
+
+    # Explicit first/last flags win over --full-name.
+    first = _flag(args, *FIRST_NAME_FLAGS)
+    if first:
+        fields['first_name'] = first
+    last = _flag(args, *LAST_NAME_FLAGS)
+    if last:
+        fields['last_name'] = last
+
+    for key, names in SCALAR_FLAGS.items():
+        value = _flag(args, *names)
+        if value:
+            fields[key] = value
+
+    # Websites accumulate: parsed text, then --websites/--website, then --linkedin.
+    websites = list(fields.get('websites') or [])
+    for name in WEBSITE_FLAGS:
+        websites.extend(_split_websites(_flag(args, name)))
+    linkedin = _flag(args, '--linkedin')
+    if linkedin:
+        # get_label_for_website labels any linkedin.com URL as "LinkedIn".
+        websites.append(linkedin)
+    fields['websites'] = _dedupe(websites)
+
+
+def _normalize(fields: Dict[str, Any]) -> Dict[str, Any]:
+    """Turn blank strings and empty lists into None so every mode looks alike."""
+    normalized: Dict[str, Any] = {}
+    for key in FIELD_KEYS:
+        value = fields.get(key)
+        if isinstance(value, str):
+            value = value.strip() or None
+        elif isinstance(value, list):
+            value = value or None
+        normalized[key] = value
+    return normalized
+
+
+def resolve_fields(args: Dict[str, Any], text: Optional[Iterable[str]] = None) -> Dict[str, Any]:
+    """Resolve the contact fields for one invocation of ``jodie new``.
+
+    Args:
+        args: The docopt argument dict.
+        text: Contact text segments (from TEXT, the clipboard or stdin), or None.
+
+    Returns:
+        A dict keyed by FIELD_KEYS, used both for the dry-run preview and for
+        building the Contact.
+    """
+    if args.get('--explicit'):
+        return _normalize(_resolve_explicit(args))
+
+    fields: Dict[str, Any] = dict.fromkeys(FIELD_KEYS)
+    if text:
+        parsed = parse_auto(list(text))
+        # Name fields are used exactly as the parser returns them.
+        fields.update({key: parsed.get(key) for key in FIELD_KEYS})
+
+    _overlay_flags(fields, args)
+    return _normalize(fields)
+
+
+def format_missing(missing: List[str]) -> str:
+    """Join missing field names: 'a', 'a and b', 'a, b, and c'."""
+    if len(missing) <= 1:
+        return ''.join(missing)
+    if len(missing) == 2:
+        return f"{missing[0]} and {missing[1]}"
+    return f"{', '.join(missing[:-1])}, and {missing[-1]}"
+
+
+def _one_line(error: BaseException) -> str:
+    message = ' '.join(str(error).split())
+    return message or type(error).__name__
+
+
+def _fail(message: str) -> int:
+    sys.stderr.write(f"jodie: {message}\n")
+    return 1
+
+
+def save_contact(fields: Dict[str, Any]) -> int:
+    """Validate the resolved fields, then save. Returns the exit status."""
+    c = jodie.contact.Contact(**fields)
+
+    missing = c.missing_required_fields()
+    if missing:
+        return _fail(f"cannot save: missing {format_missing(missing)}")
 
     sys.stdout.write(f'Saving...\n{c}\n')
-    status = 0 if c.save() else 1
-    sys.exit(status)
+    try:
+        saved = c.save()
+    except Exception as e:
+        return _fail(f"cannot save: {_one_line(e)}")
+    if not saved:
+        return _fail("cannot save: the Contacts store did not save the contact")
+    return 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = docopt(__doc__, argv=argv, version=__version__)
+
+    try:
+        text = None if args.get('--explicit') else read_text(args)
+        fields = resolve_fields(args, text)
+    except CliError as e:
+        return _fail(str(e))
+
+    if args.get('--dry-run'):
+        from jodie.cli.preview import format_preview
+        sys.stdout.write(format_preview(fields) + "\n")
+        return 0
+
+    return save_contact(fields)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

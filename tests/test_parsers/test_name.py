@@ -12,7 +12,8 @@ class TestNameParser:
     def test_name_with_middle(self):
         first, last = NameParser.parse("John Michael Doe")
         assert first == "John"
-        assert "Michael" in last or "Doe" in last
+        # No token is dropped: the middle part is folded into the last name.
+        assert last == "Michael Doe"
 
     def test_single_name(self):
         first, last = NameParser.parse("John")
