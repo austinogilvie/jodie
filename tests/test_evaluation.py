@@ -1,0 +1,108 @@
+"""Tests for the evaluation runner (tests/evaluation)."""
+
+from tests.evaluation import (
+    CONTACTS,
+    EvalContact,
+    adapt,
+    evaluate,
+    format_report,
+    parse_current,
+    select_orders,
+)
+
+
+def stub_parser(args, flags):
+    """Deterministic stand-in parser.
+
+    The first argument with a space is the name; otherwise the first two
+    single words are first and last name in the order given. ``Acme`` is the
+    company. Any input containing ``Ruiz`` is reported as ambiguous.
+    """
+    multi = [a for a in args if " " in a]
+    singles = [a for a in args if " " not in a and a != "Acme"]
+    first, last = multi[0].split(" ", 1) if multi else (singles[0], singles[1])
+    fields = {
+        "first_name": first,
+        "last_name": last,
+        "company": "Acme" if "Acme" in args else None,
+        "job_title": flags.get("title"),
+    }
+    return (fields, True) if "Ruiz" in args else fields
+
+
+STUB_CONTACTS = (
+    EvalContact("grouped", ("Jane Doe", "Acme"), "Jane", "Doe", "Acme"),
+    EvalContact("order-free", ("Noah", "Bennett"), "Noah", "Bennett", order_free_name=True),
+    EvalContact("order-fixed", ("Noah", "Bennett"), "Noah", "Bennett"),
+    EvalContact("ambiguous", ("Jane Doe", "Ruiz"), "Jane", "Doe", expect_ambiguous=True),
+    EvalContact("title-flag", ("Jane Doe",), "Jane", "Doe", title="CEO", flags={"title": "CEO"}),
+)
+
+
+def test_runner_scores_stub_parser():
+    report = evaluate(stub_parser, STUB_CONTACTS)
+
+    assert report.contacts == 5
+    assert report.orders == 9
+    assert report.correct_orders == 8
+    assert report.contacts_always_correct == 4
+    assert report.order_stable == 3          # order-free and order-fixed vary
+    assert report.ambiguities == 2
+    assert report.ambiguities_expected == 2
+    assert report.ambiguities_missed == 0
+    assert {n: (s.correct, s.wrong) for n, s in report.fields.items()} == {
+        "first_name": (8, 1), "last_name": (8, 1), "company": (9, 0), "title": (9, 0),
+    }
+    (failure,) = report.failures
+    assert failure.contact_id == "order-fixed"
+    assert failure.args == ("Bennett", "Noah")
+    assert failure.wrong == {"first_name": ("Noah", "Bennett"), "last_name": ("Bennett", "Noah")}
+
+    text = format_report(report)
+    assert "fully correct orders: 8/9" in text
+    assert "order-fixed: 1/2 correct, unstable" in text
+    assert "first_name: expected 'Noah', got 'Bennett'" in text
+
+
+def test_select_orders():
+    four = EvalContact("four", ("a", "b", "c", "d"), None, None)
+    orders = select_orders(four, max_orders=24)
+    assert len(orders) == 24 == len(set(orders))
+    assert orders[0] == four.args
+
+    five = EvalContact("five", ("a", "b", "c", "d", "e"), None, None)
+    capped = select_orders(five, max_orders=10)
+    assert len(capped) == 10 == len(set(capped))
+    assert capped[0] == five.args
+    assert capped == select_orders(five, max_orders=10)   # deterministic
+
+    assert select_orders(four, max_orders=1) == [four.args]
+    repeated = EvalContact("repeated", ("x", "x"), None, None)
+    assert select_orders(repeated) == [("x", "x")]
+
+
+def test_adapt_accepts_both_result_shapes():
+    fields = {"first_name": "Jane", "last_name": "Doe", "company": None, "job_title": "CEO"}
+    assert adapt(fields) == ({"first_name": "Jane", "last_name": "Doe",
+                              "company": None, "title": "CEO"}, False)
+    assert adapt((dict(fields, title="CTO"), True))[0]["title"] == "CTO"
+    assert adapt((fields, True))[1] is True
+
+
+def test_evaluation_set_is_well_formed():
+    assert 30 <= len(CONTACTS) <= 40
+    assert len({c.id for c in CONTACTS}) == len(CONTACTS)
+    failures_rows = [c for c in CONTACTS if c.spec.startswith("failures:")]
+    assert len(failures_rows) == 9
+    for contact in CONTACTS:
+        assert contact.args
+        if contact.email:
+            assert any(contact.email in arg for arg in contact.args)
+
+
+def test_report_for_current_parser():
+    # No numeric gate: the 0.2.0 parser is expected to get many of these wrong.
+    report = evaluate(parse_current, max_orders=1)
+    assert report.contacts == len(CONTACTS)
+    assert report.orders == len(CONTACTS)
+    assert "fully correct orders:" in format_report(report)

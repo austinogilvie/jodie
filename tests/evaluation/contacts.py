@@ -1,0 +1,164 @@
+"""Made-up contacts with their true fields, for evaluating the parser.
+
+Every person, company and address here is invented; domains are reserved
+documentation domains (``example.com``, ``*.example``), fictional company
+names, or webmail. Each contact lists the arguments a user would type to
+``jodie new`` (``args``), any field flags (``flags``, keyed by field name), and
+the fields a correct parser returns.
+
+Conventions:
+
+* ``company`` is the company the contact should be saved with. When no
+  argument names a company and the email has a work domain, that is the
+  company inferred from the domain (``jane@mail.acme.co.uk`` -> ``Acme``).
+* ``order_free_name`` marks contacts whose given/family order cannot be
+  recovered once the arguments are shuffled (the name is typed as unquoted
+  single words and nothing else pins the order). In shuffled orders either
+  order of the two name words counts as correct.
+* ``expect_ambiguous`` marks input the spec says must be reported as
+  ambiguous (#15, section 5).
+* ``spec`` names the spec #15 row or criterion a contact comes from.
+"""
+
+from dataclasses import dataclass, field
+from typing import Dict, Optional, Tuple
+
+FIELDS = ("first_name", "last_name", "company", "title")
+
+
+@dataclass(frozen=True)
+class EvalContact:
+    id: str
+    args: Tuple[str, ...]
+    first_name: Optional[str]
+    last_name: Optional[str]
+    company: Optional[str] = None
+    title: Optional[str] = None
+    email: Optional[str] = None
+    flags: Dict[str, str] = field(default_factory=dict)
+    order_free_name: bool = False
+    expect_ambiguous: bool = False
+    spec: str = ""
+
+    def expected(self) -> Dict[str, Optional[str]]:
+        return {name: getattr(self, name) for name in FIELDS}
+
+
+def _c(id, args, first, last, company=None, title=None, email=None, **kwargs):
+    return EvalContact(id, tuple(args), first, last, company, title, email, **kwargs)
+
+
+CONTACTS = (
+    # ---- Spec #15 failures table (every row) -------------------------------
+    _c("f1-unquoted-name-after-email", ["jane.doe@acme.example.com", "Jane", "Doe"],
+       "Jane", "Doe", "Acme", email="jane.doe@acme.example.com",
+       spec="failures: unquoted name after the email"),
+    _c("f2-jacobsenk-any-order", ["Karen", "Jacobsen", "Acme", "jacobsenk28@gmail.com"],
+       "Karen", "Jacobsen", "Acme", email="jacobsenk28@gmail.com", order_free_name=True,
+       spec="failures: result depends on argument order"),
+    _c("f3-long-title-ampersand",
+       ["Head of Corporate Development & Strategic Partnerships", "Jane Doe",
+        "jane.doe@acme.example.com", "Acme"],
+       "Jane", "Doe", "Acme", "Head of Corporate Development & Strategic Partnerships",
+       email="jane.doe@acme.example.com", spec="failures: half of a title beats a name"),
+    _c("f4-title-at-company", ["Jane Doe", "Tax Associate at Acme"],
+       "Jane", "Doe", "Acme", "Tax Associate", spec="failures: Title at Company"),
+    _c("f5-title-only-free-text", ["VP Engineering jane@acme.example.com"],
+       None, None, "Acme", "VP Engineering", email="jane@acme.example.com",
+       spec="failures: a title read as a name"),
+    _c("f6-given-then-family-fragment", ["Jan", "de la Cruz Silva", "jan@example.com"],
+       "Jan", "de la Cruz Silva", None, email="jan@example.com",
+       spec="failures: given name becomes the company"),
+    _c("f7-last-flag-completes-name", ["Maria del Carmen"],
+       "Maria del Carmen", "Ruiz", flags={"last_name": "Ruiz"},
+       spec="failures: del Carmen dropped"),
+    _c("f8-subdomain", ["Jane Doe", "jane@mail.acme.co.uk"],
+       "Jane", "Doe", "Acme", email="jane@mail.acme.co.uk",
+       spec="failures: subdomain taken for the company"),
+    _c("f9-personal-domain", ["Jane Doe", "me@janedoe.example"],
+       "Jane", "Doe", None, email="me@janedoe.example",
+       spec="failures: personal domain taken for an employer"),
+
+    # ---- Spec #15 acceptance criteria --------------------------------------
+    _c("a-karen-jacobsen-full-handle", ["Karen", "Jacobsen", "Acme", "karen.jacobsen@gmail.com"],
+       "Karen", "Jacobsen", "Acme", email="karen.jacobsen@gmail.com",
+       spec="acceptance: all 24 orders"),
+    _c("a-whole-name-beats-one-word", ["Jane Doe", "Jane", "jane@acme.example.com"],
+       "Jane", "Doe", "Jane", email="jane@acme.example.com",
+       spec="acceptance: handle_full outranks handle_word"),
+    _c("a-ana-grouped", ["Ana", "Garcia Lopez", "ana@globex.example.com"],
+       "Ana", "Garcia Lopez", "Globex", email="ana@globex.example.com",
+       spec="acceptance: grouping gives given and family"),
+    _c("a-plain-webmail-no-question", ["Jane Doe", "Acme", "jane@gmail.com"],
+       "Jane", "Doe", "Acme", email="jane@gmail.com",
+       spec="acceptance: no question, no warning"),
+    _c("a-maria-ambiguous", ["Maria del Carmen", "Ruiz", "maria@gmail.com"],
+       "Maria del Carmen", "Ruiz", None, email="maria@gmail.com", expect_ambiguous=True,
+       spec="acceptance: ambiguous"),
+    _c("a-maria-handle-no-split", ["Maria del Carmen", "maria.del.carmen@gmail.com"],
+       "Maria del Carmen", "Ruiz", None, email="maria.del.carmen@gmail.com",
+       flags={"last_name": "Ruiz"}, spec="acceptance: handle confirms name, not split"),
+    _c("a-first-flag-replaces", ["Jane Doe"], "Janet", "Doe", flags={"first_name": "Janet"},
+       spec="acceptance: name flag table"),
+    _c("a-first-flag-completes-particle", ["de la Cruz Silva"], "Jan", "de la Cruz Silva",
+       flags={"first_name": "Jan"}, spec="acceptance: name flag table"),
+    _c("a-first-flag-de-vries", ["de Vries"], "Jan", "de Vries", flags={"first_name": "Jan"},
+       spec="acceptance: name flag table"),
+    _c("a-last-flag-boundary", ["Ana Garcia Lopez"], "Ana Garcia", "Lopez",
+       flags={"last_name": "Lopez"}, spec="acceptance: name flag table"),
+    _c("a-last-flag-two-word-default", ["Mary Jane"], "Mary", "Watson",
+       flags={"last_name": "Watson"}, spec="acceptance: name flag table (two-word default)"),
+    _c("a-company-flag-consumes", ["Jane Doe", "Acme"], "Jane", "Doe", "Acme Corp",
+       flags={"company": "Acme Corp"}, spec="acceptance: flag consumes restated fragment"),
+    _c("a-title-comma", ["Jane Doe", "VP, Engineering", "Acme"],
+       "Jane", "Doe", "Acme", "VP, Engineering", spec="acceptance: VP, Engineering"),
+
+    # ---- Handle shapes ------------------------------------------------------
+    _c("h-initial-family", ["Tomas Lindqvist", "Initech", "tlindqvist@initech.example"],
+       "Tomas", "Lindqvist", "Initech", email="tlindqvist@initech.example"),
+    _c("h-family-given", ["Lena Fischer", "Northwind Labs", "fischer.lena@northwindlabs.example"],
+       "Lena", "Fischer", "Northwind Labs", email="fischer.lena@northwindlabs.example"),
+    _c("h-nickname", ["William Hart", "Globex", "bill@globex.example.com"],
+       "William", "Hart", "Globex", email="bill@globex.example.com"),
+    _c("h-initials-only", ["Grace Okafor", "Initech", "go@initech.example"],
+       "Grace", "Okafor", "Initech", email="go@initech.example"),
+    _c("h-unquoted-given-handle", ["Noah", "Bennett", "Initech", "noah@initech.example"],
+       "Noah", "Bennett", "Initech", email="noah@initech.example", order_free_name=True),
+
+    # ---- Longer names ---------------------------------------------------------
+    _c("n-van-particle", ["Daniel van Horn Bell", "Acme", "daniel@acme.example.com"],
+       "Daniel", "van Horn Bell", "Acme", email="daniel@acme.example.com"),
+    _c("n-compound-given", ["Jean-Luc Moreau", "Globex", "jeanluc.moreau@globex.example.com"],
+       "Jean-Luc", "Moreau", "Globex", email="jeanluc.moreau@globex.example.com"),
+
+    # ---- Companies --------------------------------------------------------------
+    _c("c-company-is-given-name", ["Olivia Grant", "Grace", "olivia@grace.example"],
+       "Olivia", "Grant", "Grace", email="olivia@grace.example"),
+    _c("c-company-chase", ["Marcus Hale", "Chase", "marcus.hale@gmail.com"],
+       "Marcus", "Hale", "Chase", email="marcus.hale@gmail.com"),
+    _c("c-legal-suffix", ["Sofia Rossi", "Acme Inc", "srossi@acme.example.com"],
+       "Sofia", "Rossi", "Acme Inc", email="srossi@acme.example.com"),
+    _c("c-three-word-company", ["Ethan Park", "Northwind Robotics Group", "ethan@northwind.example"],
+       "Ethan", "Park", "Northwind Robotics Group", email="ethan@northwind.example"),
+    _c("c-co-uk", ["Omar Haddad", "Globex", "omar.haddad@globex.co.uk"],
+       "Omar", "Haddad", "Globex", email="omar.haddad@globex.co.uk"),
+    _c("c-personal-domain-with-company", ["Ines Duarte", "Initech", "ines@inesduarte.example"],
+       "Ines", "Duarte", "Initech", email="ines@inesduarte.example"),
+    _c("c-domain-only", ["Samuel Okoye", "samuel.okoye@northwindlabs.example"],
+       "Samuel", "Okoye", "Northwindlabs", email="samuel.okoye@northwindlabs.example"),
+
+    # ---- Titles -----------------------------------------------------------------
+    _c("t-one-word", ["Chloe Martin", "Engineer", "Initech", "chloe.martin@initech.example"],
+       "Chloe", "Martin", "Initech", "Engineer", email="chloe.martin@initech.example"),
+    _c("t-head-of", ["Hannah Weber", "Head of Product", "Globex", "hannah.weber@globex.example.com"],
+       "Hannah", "Weber", "Globex", "Head of Product", email="hannah.weber@globex.example.com"),
+    _c("t-eight-words",
+       ["Felix Hartmann", "Senior Director of Global Sales and Business Operations", "Initech"],
+       "Felix", "Hartmann", "Initech", "Senior Director of Global Sales and Business Operations"),
+
+    # ---- Phones and URLs mixed in ------------------------------------------------
+    _c("m-phone-and-url",
+       ["Yuki Tanaka", "Globex", "yuki@globex.example.com", "(212) 555-0142",
+        "https://globex.example.com"],
+       "Yuki", "Tanaka", "Globex", email="yuki@globex.example.com"),
+)
