@@ -57,6 +57,13 @@ Arguments:
     COMPANY                             Company name for explicit positional mode.
     TITLE                               Job title for explicit positional mode.
 
+Text and Flags:
+    Text from TEXT, the clipboard or stdin is parsed first. Each contact field
+    flag that is set then overrides the parsed value for its field. Websites
+    from the text, the website flags and the LinkedIn flag are combined, in
+    that order, without duplicates. Explicit positional mode reads only its
+    positional fields.
+
 Input Modes:
     --paste                             Read contact text from clipboard.
     --stdin                             Read contact text from stdin.
@@ -171,6 +178,37 @@ jodie new \
     --linkedin "https://linkedin.com/in/johndoe" \
     --websites "https://acme.com,https://github.com/johndoe"
 ```
+
+### Combine Text and Flags
+
+Text and flags can be used together. The text (positional, `--paste` or
+`--stdin`) is parsed first, then every field flag you set overrides the parsed
+value for that field:
+
+```bash
+jodie new jane@example.com "Jane Doe" "CEO" Acme \
+    --company "Acme Corp" \
+    --websites https://example.com \
+    --dry-run
+```
+
+This keeps the name, email and title parsed from the text, uses `Acme Corp` as
+the company, and adds the website. Websites are never replaced: those found in
+the text, `--websites`/`--website` and `--linkedin` are combined in that order
+with duplicates removed. `--full-name` is split with the same name parser the
+text uses, and `--first`/`--last` win over `--full-name`.
+
+### Missing Required Fields
+
+A contact needs a first name, a last name, and an email or phone. If any are
+missing, nothing is saved and jodie prints one line naming them, then exits 1:
+
+```
+$ jodie new --company Acme --websites https://example.com
+jodie: cannot save: missing first name, last name, and an email or phone
+```
+
+`--dry-run` still shows whatever was parsed, complete or not.
 
 ### Strict Positional Mode
 

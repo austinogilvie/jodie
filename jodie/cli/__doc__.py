@@ -16,6 +16,13 @@ Arguments:
     COMPANY                             Company name for explicit positional mode.
     TITLE                               Job title for explicit positional mode.
 
+Text and Flags:
+    Text from TEXT, the clipboard or stdin is parsed first. Each contact field
+    flag that is set then overrides the parsed value for its field. Websites
+    from the text, the website flags and the LinkedIn flag are combined, in
+    that order, without duplicates. Explicit positional mode reads only its
+    positional fields.
+
 Input Modes:
     --paste                             Read contact text from clipboard.
     --stdin                             Read contact text from stdin.
