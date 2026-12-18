@@ -6,6 +6,8 @@ import re
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from nameparser import HumanName
+
 from jodie.constants import WEBMAIL_DOMAINS
 from .parsers import EmailParser, NameParser, PhoneParser, TitleParser, WebsiteParser
 
@@ -94,6 +96,22 @@ SIGNOFF_PATTERN = re.compile(
     re.IGNORECASE,
 )
 BARE_DOMAIN = re.compile(r"^[a-z0-9-]+(?:\.[a-z0-9-]+)+$", re.IGNORECASE)
+
+# Lowercase name particles that do not count toward the name-length limit.
+NAME_PARTICLES = {
+    "de", "la", "las", "los", "del", "della", "van", "von", "der", "den",
+    "di", "da", "do", "dos", "das", "du", "le", "bin", "bint", "binti", "ibn",
+    "al", "el", "y", "e", "ter", "ten", "zu",
+}
+MAX_NAME_WORDS = 5
+MAX_NAME_TEXT_WORDS = 8
+
+# One-word titles that are also common surnames or given names. At the end of
+# an otherwise plausible name ("Daniel Lead") they are read as part of the name.
+AMBIGUOUS_NAME_TITLES = {
+    "head", "lead", "principal", "partner", "fellow", "scholar", "writer",
+    "artist", "editor", "producer", "director", "president",
+}
 
 
 def parse_contact_fields(arguments: Any) -> Dict[str, Any]:
@@ -369,7 +387,7 @@ def _find_title_in_pieces(pieces: List[_Piece]) -> Optional[Tuple[int, int, int,
             order += 1
             part = piece.text[part_start:part_end]
             span = _title_span_in_part(part, allow_whole=not piece.free_text)
-            if not span:
+            if not span or _is_surname_not_title(part, *span):
                 continue
             start, end = span[0] + part_start, span[1] + part_start
             start, end = _absorb_title_parts(piece.text, spans, part_index, start, end)
@@ -381,6 +399,21 @@ def _find_title_in_pieces(pieces: List[_Piece]) -> Optional[Tuple[int, int, int,
                 best = (index, start, end, title)
                 best_key = key
     return best
+
+
+def _is_surname_not_title(part: str, start: int, end: int) -> bool:
+    """True for "Daniel Lead": a one-word title ending a plausible name.
+
+    Unambiguous titles ("Jane Doe CEO") are still taken as titles.
+    """
+    title = part[start:end].strip()
+    head = part[:start].strip()
+    if part[end:].strip() or not head or len(title.split()) != 1:
+        return False
+    if _normalize_word(title) not in AMBIGUOUS_NAME_TITLES:
+        return False
+    first_name, last_name = NameParser.parse(head)
+    return _plausible_name(head, first_name, last_name)
 
 
 def _part_spans(text: str) -> List[Tuple[int, int]]:
@@ -701,7 +734,9 @@ def _pick_name_segment(segments: List[str]) -> Optional[Tuple[str, str, str]]:
             score += 1
         if last_name:
             score += 2
-        if len(segment.split()) <= 3:
+        # Particles, honorifics and suffixes are strong evidence of a person's
+        # name, so a long name that has them scores like a short one.
+        if len(segment.split()) <= 3 or _name_word_count(segment) < len(segment.split()):
             score += 1
 
         if score > best_score:
@@ -711,13 +746,32 @@ def _pick_name_segment(segments: List[str]) -> Optional[Tuple[str, str, str]]:
     return best_candidate
 
 
+def _name_word_count(text: str) -> int:
+    """Count the words of a person's name that are names themselves.
+
+    Lowercase particles ("de", "la", "van") and the titles and suffixes that
+    ``HumanName`` strips ("Dr.", "Jr.") do not count.
+    """
+    name = HumanName(text)
+    words = f"{name.first} {name.middle} {name.last}".split()
+    return sum(1 for word in words if not (word.islower() and word in NAME_PARTICLES))
+
+
 def _plausible_name(text: str, first_name: str, last_name: str) -> bool:
     if not first_name and not last_name:
         return False
 
     words = text.split()
-    if not words or len(words) > 4:
+    if not words or len(words) > MAX_NAME_TEXT_WORDS:
         return False
+    if len(words) > 4:
+        # Longer text is a name only if at most five words are names and none
+        # of it is title vocabulary (free text such as "John Smith Founder
+        # Example AI" must not become a name).
+        if _name_word_count(text) > MAX_NAME_WORDS:
+            return False
+        if any(_is_title_word(word) for word in words) or _find_title_match(text):
+            return False
 
     lowered = {word.lower().strip(".,") for word in words}
     if lowered & BUSINESS_TERMS:

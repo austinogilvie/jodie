@@ -239,5 +239,9 @@ class NameParser(BaseParser):
         # Use the `HumanName` class to parse the name intelligently.
         name = HumanName(name_portion)
 
-        # Return the first and last names as a tuple.
-        return name.first, f"{name.middle} {name.last}".strip()
+        # The first name holds exactly one name; every other name word
+        # (middle names, particles, compound surnames) goes to the last name.
+        first_words = name.first.split()
+        first = first_words[0] if first_words else ""
+        rest = " ".join(first_words[1:] + [name.middle, name.last])
+        return first, " ".join(rest.split())
